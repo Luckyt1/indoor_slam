@@ -1,7 +1,6 @@
 // #include <so3_math.h>
 #include <malloc.h>
 #include <pcl/filters/voxel_grid.h>
-#include <pcl/io/pcd_io.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl_conversions/pcl_conversions.h>
@@ -19,7 +18,6 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
-#include <unordered_map>
 
 #include "li_initialization.h"
 
@@ -30,8 +28,6 @@ using namespace std;
 const float MOV_THRESHOLD = 1.5f;
 
 string root_dir = ROOT_DIR;
-
-int time_log_counter = 0;
 
 bool init_map = false, flg_first_scan = true;
 
@@ -316,99 +312,27 @@ void publish_init_map(
   pubLaserCloudFullRes->publish(laserCloudmsg);
 }
 
-PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI(500000, 1));
-PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
-static std::mutex pcd_save_mutex;
+// Mapping geometry is filtered and persisted by the separate FreeDOM node.
+// Keep this flag only for the existing per-frame rear/occlusion mask; the
+// live scan used by navigation never receives the accumulated static map.
+static std::mutex mapping_session_mutex;
 static bool app_mapping_active = false;
 static bool app_mapping_paused = false;
-
-void resetPcdSaveCloud()
-{
-  pcl_wait_save->clear();
-}
-
-bool removePreviousScansPcd(std::string * message)
-{
-  const std::filesystem::path pcd_path =
-    std::filesystem::path(ROOT_DIR) / "PCD" / "scans.pcd";
-  std::error_code error;
-  std::filesystem::remove(pcd_path, error);
-  if (!error) {
-    return true;
-  }
-  if (message) {
-    *message = "failed to remove previous scans.pcd: " + error.message();
-  }
-  RCLCPP_ERROR(
-    LOGGER, "Failed to remove previous PCD map %s: %s",
-    pcd_path.c_str(), error.message().c_str());
-  return false;
-}
-
-void accumulatePcdSaveCloud(const PointCloudXYZI & cloud)
-{
-  // Persist the same filtered world-frame cloud that is published to the live
-  // mapping UI. Save-time loop closure or visibility filtering changes point
-  // coordinates/removes points and makes the final PCD/PGM disagree with what
-  // the operator approved while mapping.
-  *pcl_wait_save += cloud;
-}
-
-PointCloudXYZI::Ptr buildPcdSaveCloud()
-{
-  return pcl_wait_save;
-}
-
-bool saveScansPcd(const PointCloudXYZI & cloud)
-{
-  const std::filesystem::path pcd_path = std::filesystem::path(ROOT_DIR) / "PCD" / "scans.pcd";
-
-  try {
-    std::filesystem::create_directories(pcd_path.parent_path());
-    pcl::PCDWriter pcd_writer;
-    pcd_writer.writeBinary(pcd_path.string(), cloud);
-    return true;
-  } catch (const std::exception & ex) {
-    RCLCPP_ERROR(LOGGER, "Failed to save PCD map to %s: %s", pcd_path.c_str(), ex.what());
-    return false;
-  }
-}
-
-bool saveCurrentPcdMap(std::string * message)
-{
-  PointCloudXYZI::Ptr pcd_cloud = buildPcdSaveCloud();
-  if (pcd_cloud->empty()) {
-    if (message) {
-      *message = "no points to save";
-    }
-    return false;
-  }
-  if (!saveScansPcd(*pcd_cloud)) {
-    if (message) {
-      *message = "failed to write src/Point-LIO/PCD/scans.pcd";
-    }
-    return false;
-  }
-  if (message) {
-    *message = "saved src/Point-LIO/PCD/scans.pcd";
-  }
-  return true;
-}
 
 void publish_frame_world(
   const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pubLaserCloudFullRes)
 {
   PointCloudXYZI::Ptr live_cloud = feats_down_world;
   {
-    std::lock_guard<std::mutex> lock(pcd_save_mutex);
+    std::lock_guard<std::mutex> lock(mapping_session_mutex);
     if (app_mapping_active) {
       live_cloud = buildWorldCloudForMapping();
     }
   }
   if (scan_pub_en) {
     sensor_msgs::msg::PointCloud2 laserCloudmsg;
-    // Mapping preview matches the filtered saved map. Outside an App mapping
-    // session, navigation keeps the complete 360-degree safety scan.
+    // This is the current observation, used by FreeDOM and the live scan.
+    // FreeDOM publishes its complete static snapshot on a separate topic.
     pcl::toROSMsg(*live_cloud, laserCloudmsg);
 
     laserCloudmsg.header.stamp = get_ros_time(lidar_end_time);
@@ -416,15 +340,7 @@ void publish_frame_world(
     pubLaserCloudFullRes->publish(laserCloudmsg);
   }
 
-  //--------------------------save map-----------------------------------
-  // 1. make sure you have enough memories
-  // 2. noted that pcd save will influence the real-time performances
-  if (pcd_save_en) {
-    std::lock_guard<std::mutex> lock(pcd_save_mutex);
-    if (app_mapping_active && !app_mapping_paused) {
-      accumulatePcdSaveCloud(*live_cloud);
-    }
-  }
+
 }
 
 void publish_frame_body(
@@ -514,7 +430,34 @@ void publish_odometry(
     transform.transform.rotation.y = odomAftMapped.pose.pose.orientation.y;
     transform.transform.rotation.z = odomAftMapped.pose.pose.orientation.z;
     transform.header.stamp = odomAftMapped.header.stamp;
-    tf_br->sendTransform(transform);
+
+    // FreeDOM ray origins must include the LiDAR-to-IMU extrinsic, using the
+    // same estimator state and timestamp as this scan (also when estimated).
+    geometry_msgs::msg::TransformStamped lidar_transform;
+    lidar_transform.header = transform.header;
+    lidar_transform.header.frame_id = body_frame;
+    lidar_transform.child_frame_id = lidar_mapping_frame;
+    Eigen::Matrix3d lidar_rotation = Lidar_R_wrt_IMU;
+    Eigen::Vector3d lidar_translation = Lidar_T_wrt_IMU;
+    if (extrinsic_est_en) {
+      if (use_imu_as_input) {
+        lidar_rotation = kf_input.x_.offset_R_L_I.matrix();
+        lidar_translation = kf_input.x_.offset_T_L_I;
+      } else {
+        lidar_rotation = kf_output.x_.offset_R_L_I.matrix();
+        lidar_translation = kf_output.x_.offset_T_L_I;
+      }
+    }
+    const Eigen::Quaterniond lidar_quaternion(lidar_rotation);
+    lidar_transform.transform.translation.x = lidar_translation.x();
+    lidar_transform.transform.translation.y = lidar_translation.y();
+    lidar_transform.transform.translation.z = lidar_translation.z();
+    lidar_transform.transform.rotation.x = lidar_quaternion.x();
+    lidar_transform.transform.rotation.y = lidar_quaternion.y();
+    lidar_transform.transform.rotation.z = lidar_quaternion.z();
+    lidar_transform.transform.rotation.w = lidar_quaternion.w();
+    tf_br->sendTransform(std::vector<geometry_msgs::msg::TransformStamped>{
+      transform, lidar_transform});
   }
 }
 
@@ -636,40 +579,26 @@ int main(int argc, char ** argv)
     nh->create_publisher<sensor_msgs::msg::PointCloud2>("cloud_effected", 1000);
   auto pub_laser_cloud_map = nh->create_publisher<sensor_msgs::msg::PointCloud2>("Laser_map", 1000);
   auto pub_odom_aft_mapped =
-    nh->create_publisher<nav_msgs::msg::Odometry>("aft_mapped_to_init", 1000);
+    nh->create_publisher<nav_msgs::msg::Odometry>("aft_mapped_to_init", rclcpp::QoS(20));
   auto pub_path = nh->create_publisher<nav_msgs::msg::Path>("path", 1000);
   auto mapping_start_srv = nh->create_service<std_srvs::srv::Trigger>("/point_lio/mapping/start",
     [](
       const std::shared_ptr<std_srvs::srv::Trigger::Request>,
       std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
-      std::lock_guard<std::mutex> lock(pcd_save_mutex);
-      if (!pcd_save_en) {
-        response->success = false;
-        response->message = "pcd_save.pcd_save_en is false";
-        return;
-      }
-      resetPcdSaveCloud();
-      app_mapping_active = false;
-      app_mapping_paused = false;
-      std::string cleanup_message;
-      if (!removePreviousScansPcd(&cleanup_message)) {
-        response->success = false;
-        response->message = cleanup_message;
-        return;
-      }
+      std::lock_guard<std::mutex> lock(mapping_session_mutex);
       app_mapping_active = true;
       app_mapping_paused = false;
       response->success = true;
-      response->message = "Point-LIO mapping accumulation started";
+      response->message = "Point-LIO mapping observations started";
     });
   auto mapping_pause_srv = nh->create_service<std_srvs::srv::SetBool>("/point_lio/mapping/pause",
     [](
       const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
       std::shared_ptr<std_srvs::srv::SetBool::Response> response) {
-      std::lock_guard<std::mutex> lock(pcd_save_mutex);
+      std::lock_guard<std::mutex> lock(mapping_session_mutex);
       if (!app_mapping_active) {
         response->success = false;
-        response->message = "no active Point-LIO mapping accumulation";
+        response->message = "no active Point-LIO mapping observations";
         return;
       }
       app_mapping_paused = request->data;
@@ -677,29 +606,15 @@ int main(int argc, char ** argv)
       response->message = app_mapping_paused ? "Point-LIO mapping paused" :
         "Point-LIO mapping resumed";
     });
-  auto mapping_save_srv = nh->create_service<std_srvs::srv::Trigger>("/point_lio/mapping/save",
-    [](
-      const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-      std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
-      std::lock_guard<std::mutex> lock(pcd_save_mutex);
-      std::string message;
-      response->success = saveCurrentPcdMap(&message);
-      response->message = message;
-      if (response->success) {
-        app_mapping_active = false;
-        app_mapping_paused = false;
-      }
-    });
   auto mapping_cancel_srv = nh->create_service<std_srvs::srv::Trigger>("/point_lio/mapping/cancel",
     [](
       const std::shared_ptr<std_srvs::srv::Trigger::Request>,
       std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
-      std::lock_guard<std::mutex> lock(pcd_save_mutex);
-      resetPcdSaveCloud();
+      std::lock_guard<std::mutex> lock(mapping_session_mutex);
       app_mapping_active = false;
       app_mapping_paused = false;
       response->success = true;
-      response->message = "Point-LIO mapping accumulation cancelled";
+      response->message = "Point-LIO mapping observations cancelled";
     });
   auto tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(nh);
 
@@ -714,19 +629,30 @@ int main(int argc, char ** argv)
         RCLCPP_WARN(LOGGER, "reset when rosbag play back");
         p_imu->Reset();
         feats_undistort.reset(new PointCloudXYZI());
+        init_feats_world.reset(new PointCloudXYZI());
+        Measures.imu.clear();
         if (use_imu_as_input) {
-          // state_in = kf_input.get_x();
           state_in = state_input();
+          kf_input.change_x(state_in);
           kf_input.change_P(P_init);
         } else {
-          // state_out = kf_output.get_x();
           state_out = state_output();
+          kf_output.change_x(state_out);
           kf_output.change_P(P_init_output);
         }
         flg_first_scan = true;
         is_first_frame = true;
         flg_reset = false;
         init_map = false;
+        first_lidar_time = 0.0;
+        first_imu_time = 0.0;
+        lidar_end_time = 0.0;
+        time_current = 0.0;
+        time_predict_last_const = 0.0;
+        time_update_last = 0.0;
+        t_last = 0.0;
+        timediff_imu_wrt_lidar = 0.0;
+        timediff_set_flg = false;
 
         {
           ivox_.reset(new IVoxType(ivox_options_));
@@ -800,16 +726,19 @@ int main(int argc, char ** argv)
       if (!p_imu->after_imu_init_)  // !p_imu->UseLIInit &&
       {
         if (!p_imu->imu_need_init_) {
-          V3D tmp_gravity;
-          if (imu_en) {
-            tmp_gravity = -p_imu->mean_acc / p_imu->mean_acc.norm() * G_m_s2;
-          } else {
-            tmp_gravity << VEC_FROM_ARRAY(gravity_init);
-            p_imu->after_imu_init_ = true;
-          }
-          // V3D tmp_gravity << VEC_FROM_ARRAY(gravity_init);
           M3D rot_init;
-          p_imu->Set_init(tmp_gravity, rot_init);
+          if (!p_imu->initialize_gravity(gravity_init, rot_init)) {
+            if (imu_en) {
+              // Retry with fresh samples; Process must not mark an invalid
+              // initialization complete on the next cloud frame.
+              p_imu->Reset();
+            } else {
+              RCLCPP_FATAL(LOGGER, "Cannot initialize mapping without a valid gravity direction");
+              flg_exit = true;
+            }
+            continue;
+          }
+          p_imu->after_imu_init_ = true;
           kf_input.x_.rot = rot_init;
           kf_output.x_.rot = rot_init;
           // kf_input.x_.rot; //.normalize();
@@ -1293,7 +1222,7 @@ int main(int argc, char ** argv)
       t5 = point_lio::wall_time();
       /******* Publish points *******/
       if (path_en) publish_path(pub_path);
-      if (scan_pub_en || pcd_save_en) publish_frame_world(pub_laser_cloud_full_res);
+      if (scan_pub_en) publish_frame_world(pub_laser_cloud_full_res);
       if (scan_pub_en && scan_body_pub_en) publish_frame_body(pub_laser_cloud_full_res_body);
 
       /*** Debug variables Logging ***/
@@ -1306,11 +1235,6 @@ int main(int argc, char ** argv)
         aver_time_match = aver_time_match * (frame_num - 1) / frame_num + (match_time) / frame_num;
         aver_time_solve = aver_time_solve * (frame_num - 1) / frame_num + solve_time / frame_num;
         aver_time_propag = aver_time_propag * (frame_num - 1) / frame_num + propag_time / frame_num;
-        T1[time_log_counter] = Measures.lidar_beg_time;
-        s_plot[time_log_counter] = t5 - t0;
-        s_plot2[time_log_counter] = feats_undistort->points.size();
-        s_plot3[time_log_counter] = aver_time_consu;
-        time_log_counter++;
         printf(
           "[ mapping ]: time: IMU + Map + Input Downsample: %0.6f ave match: %0.6f ave solve: "
           "%0.6f  ave ICP: %0.6f  map incre: %0.6f ave total: %0.6f icp: %0.6f propogate: %0.6f \n",
@@ -1338,18 +1262,6 @@ int main(int argc, char ** argv)
       }
     }
     rate.sleep();
-  }
-  //--------------------------save map-----------------------------------
-  /* 1. make sure you have enough memories
-    /* 2. noted that pcd save will influence the real-time performences **/
-  if (pcd_save_en) {
-    std::lock_guard<std::mutex> lock(pcd_save_mutex);
-    if (app_mapping_active) {
-      std::string message;
-      if (!saveCurrentPcdMap(&message)) {
-        RCLCPP_WARN(LOGGER, "%s", message.c_str());
-      }
-    }
   }
   if (fp != nullptr) fclose(fp);
   if (fout_out.is_open()) fout_out.close();

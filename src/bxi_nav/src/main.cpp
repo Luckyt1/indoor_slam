@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -17,8 +18,10 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
+#include "nav_msgs/msg/path.hpp"
 #include "nav2_msgs/action/navigate_through_poses.hpp"
 #include "nav2_msgs/action/navigate_to_pose.hpp"
+#include "nav2_msgs/msg/behavior_tree_log.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "std_srvs/srv/set_bool.hpp"
@@ -28,6 +31,7 @@
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_listener.h"
+#include "obstacle_signal.hpp"
 
 using namespace std::chrono_literals;
 
@@ -115,6 +119,43 @@ public:
     auto latched_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
     pose_pub_ = this->create_publisher<NavPose>("/nav/pose", latched_qos);
     status_pub_ = this->create_publisher<NavStatus>("/nav/status", latched_qos);
+    obstacle_.subscribe(*this);
+    plan_sub_ = this->create_subscription<nav_msgs::msg::Path>(
+      "/debug/plan", 10, [this](nav_msgs::msg::Path::ConstSharedPtr path) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (navigation_active_ && !path->poses.empty() &&
+          rclcpp::Time(path->header.stamp) >= planning_started_at_)
+        {
+          plan_received_ = true;
+          publishStatusLocked();
+        }
+      });
+    bt_log_sub_ = this->create_subscription<nav2_msgs::msg::BehaviorTreeLog>(
+      "/behavior_tree_log", 10,
+      [this](nav2_msgs::msg::BehaviorTreeLog::ConstSharedPtr log) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!navigation_active_ || navigation_stopping_ ||
+          rclcpp::Time(log->timestamp) < planning_started_at_) {return;}
+        for (const auto & event : log->event_log) {
+          const bool planner = event.node_name == "ComputePathToPose" ||
+            event.node_name == "ComputePathThroughPoses";
+          const bool controller = event.node_name == "FollowPath";
+          if (planner || controller) {
+            if (event.current_status == "FAILURE") {
+              bt_failure_candidate_ = planner ? "planning_failed" : "execution_failed";
+            } else if (event.current_status == "RUNNING" || event.current_status == "SUCCESS") {
+              bt_failure_candidate_.clear();
+            }
+          }
+          if ((event.node_name == "NavigateRecovery" ||
+            event.node_name == "NavigateThroughPosesRecovery") && event.current_status == "FAILURE")
+          {
+            navigation_failure_code_ = bt_failure_candidate_;
+            bt_terminal_received_ = true;
+            bt_terminal_cv_.notify_all();
+          }
+        }
+      });
     // 内部桥接：App 初始化 service 转成 Nav2 标准 /initialpose topic。
     initialpose_pub_ =
       this->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("/initialpose", 10);
@@ -151,7 +192,7 @@ public:
       std::bind(&AppNavGateway::onFollowAccepted, this, std::placeholders::_1));
 
     // 即使没有导航 feedback，也定时补发状态，方便 App 显示在线/空闲状态。
-    status_timer_ = this->create_wall_timer(1s, std::bind(&AppNavGateway::publishStatus, this));
+    status_timer_ = this->create_wall_timer(100ms, std::bind(&AppNavGateway::publishStatus, this));
     publishStatus();
     RCLCPP_INFO(
       this->get_logger(),
@@ -218,7 +259,7 @@ private:
     std::thread{std::bind(&AppNavGateway::executeFollowWaypoints, this, goal_handle)}.detach();
   }
 
-  // 抢占导航执行权：成功后状态进入 navigating，失败说明已有任务在跑。
+  // 抢占导航执行权：成功后状态进入 starting，失败说明已有任务在跑。
   bool claimNavigationSlot()
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -227,7 +268,12 @@ private:
     }
     navigation_active_ = true;
     pause_requested_ = false;
-    state_ = "navigating";
+    state_ = "starting";
+    plan_received_ = false;
+    obstacle_seen_blocked_ = false;
+    obstacle_signal_failed_ = false;
+    navigation_stopping_ = false;
+    planning_started_at_ = this->now();
     resetMetricsLocked();
     publishStatusLocked();
     return true;
@@ -292,7 +338,7 @@ private:
     }
 
     result->success = false;
-    result->message = "navigation failed";
+    result->message = navigationFailureCode("navigation failed");
     goal_handle->abort(result);
     releaseNavigationSlot("failed");
   }
@@ -355,7 +401,7 @@ private:
     }
 
     result->success = false;
-    result->message = "waypoints failed";
+    result->message = navigationFailureCode("waypoints failed");
     result->completed_count = currentWaypointIndex();
     result->failed_index = currentWaypointIndex();
     goal_handle->abort(result);
@@ -392,10 +438,32 @@ private:
           publish_feedback(feedback);
         };
 
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        plan_received_ = false;
+        bt_failure_candidate_.clear();
+        navigation_failure_code_.clear();
+        bt_terminal_received_ = false;
+        obstacle_seen_blocked_ = false;
+        obstacle_signal_failed_ = false;
+        navigation_stopping_ = false;
+        planning_started_at_ = this->now();
+        publishStatusLocked();
+      }
       auto nav_goal_handle_future = client->async_send_goal(nav_goal, options);
+      bool send_timed_out = false;
       if (nav_goal_handle_future.wait_for(5s) != std::future_status::ready) {
-        RCLCPP_ERROR(this->get_logger(), "Timed out sending %s goal", action_name);
-        return aborted_result;
+        send_timed_out = true;
+        RCLCPP_ERROR(this->get_logger(), "Timed out sending %s goal; keep stopped", action_name);
+        {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          navigation_stopping_ = true;
+          publishStatusLocked();
+        }
+        // A late acceptance can still start motion; retain ownership until it resolves.
+        while (rclcpp::ok() &&
+          nav_goal_handle_future.wait_for(100ms) != std::future_status::ready) {}
+        if (!rclcpp::ok()) {return aborted_result;}
       }
 
       auto nav_goal_handle = nav_goal_handle_future.get();
@@ -405,31 +473,80 @@ private:
       }
 
       auto result_future = client->async_get_result(nav_goal_handle);
+      enum class StopReason {None, Pause, Cancel, Fault};
+      auto stop_reason = send_timed_out ? StopReason::Fault : StopReason::None;
+      decltype(client->async_cancel_goal(nav_goal_handle)) cancel_future;
+      auto next_cancel = std::chrono::steady_clock::now();
       while (rclcpp::ok()) {
-        // App action 被取消时，同步取消底层 Nav2 action。
         if (app_goal_handle->is_canceling()) {
-          client->async_cancel_goal(nav_goal_handle);
-          WrappedResult canceled_result;
-          canceled_result.code = rclcpp_action::ResultCode::CANCELED;
-          return canceled_result;
+          stop_reason = StopReason::Cancel;
+        } else if (obstacleSignalLost()) {
+          stop_reason = StopReason::Fault;
+        } else if (pauseRequested() && stop_reason == StopReason::None) {
+          stop_reason = StopReason::Pause;
+        }
+        if (stop_reason != StopReason::None) {
+          {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            navigation_stopping_ = true;
+            publishStatusLocked();
+          }
+          try {
+            if (cancel_future.valid() &&
+              cancel_future.wait_for(0s) == std::future_status::ready)
+            {
+              const auto response = cancel_future.get();
+              cancel_future = {};
+              if (response->return_code != 0 || response->goals_canceling.empty()) {
+                RCLCPP_WARN_THROTTLE(
+                  this->get_logger(), *this->get_clock(), 2000,
+                  "Nav2 cancellation not confirmed; keep stopped");
+              }
+              next_cancel = std::chrono::steady_clock::now() + 1s;
+            }
+            if (!cancel_future.valid() && std::chrono::steady_clock::now() >= next_cancel) {
+              next_cancel = std::chrono::steady_clock::now() + 1s;
+              cancel_future = client->async_cancel_goal(nav_goal_handle);
+            }
+          } catch (const std::exception & error) {
+            cancel_future = {};
+            next_cancel = std::chrono::steady_clock::now() + 1s;
+            RCLCPP_ERROR_THROTTLE(
+              this->get_logger(), *this->get_clock(), 2000,
+              "Nav2 cancellation failed; keep stopped: %s", error.what());
+          }
         }
 
-        // /nav/pause 置位后取消底层目标并进入 paused；恢复后重新发送原目标。
-        if (pauseRequested()) {
-          client->async_cancel_goal(nav_goal_handle);
-          setState("paused");
+        // An acknowledgement is not a terminal result: retain the slot and stop gate.
+        if (result_future.wait_for(100ms) == std::future_status::ready) {
+          const auto result = result_future.get();
+          if (stop_reason == StopReason::Fault) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            navigation_failure_code_.clear();
+            return aborted_result;
+          }
+          if (stop_reason == StopReason::Cancel) {
+            WrappedResult canceled_result;
+            canceled_result.code = rclcpp_action::ResultCode::CANCELED;
+            return canceled_result;
+          }
+          if (stop_reason != StopReason::Pause ||
+            result.code == rclcpp_action::ResultCode::SUCCEEDED)
+          {
+            if (result.code == rclcpp_action::ResultCode::ABORTED) {
+              // Action results and BT events use separate DDS channels and may arrive out of order.
+              std::unique_lock<std::mutex> lock(state_mutex_);
+              bt_terminal_cv_.wait_for(lock, 200ms, [this] {return bt_terminal_received_;});
+            }
+            return result;
+          }
           waitUntilResumeOrCancel(app_goal_handle);
           if (app_goal_handle->is_canceling()) {
             WrappedResult canceled_result;
             canceled_result.code = rclcpp_action::ResultCode::CANCELED;
             return canceled_result;
           }
-          setState("navigating");
           break;
-        }
-
-        if (result_future.wait_for(100ms) == std::future_status::ready) {
-          return result_future.get();
         }
       }
     }
@@ -494,9 +611,7 @@ private:
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       pause_requested_ = request->data;
-      if (navigation_active_) {
-        state_ = pause_requested_ ? "paused" : "navigating";
-      } else if (!pause_requested_ && state_ == "paused") {
+      if (!navigation_active_ && !pause_requested_ && state_ == "paused") {
         state_ = "idle";
       }
       publishStatusLocked();
@@ -537,6 +652,19 @@ private:
     return pause_requested_;
   }
 
+  bool obstacleSignalLost()
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto obstacle = obstacle_.snapshot();
+    if (navigation_active_ && !pause_requested_ && plan_received_ &&
+      ((obstacle.unavailable && obstacle.fresh) ||
+      (obstacle_seen_blocked_ && obstacle.blocked && !obstacle.fresh)))
+    {
+      obstacle_signal_failed_ = true;
+    }
+    return obstacle_signal_failed_;
+  }
+
   uint16_t numberOfRecoveries()
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -555,14 +683,6 @@ private:
     current_waypoint_index_ = current_waypoint_index;
   }
 
-  // 只改状态字符串并立刻发布 /nav/status。
-  void setState(const std::string & state)
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    state_ = state;
-    publishStatusLocked();
-  }
-
   // Nav2 feedback 到达时，统一刷新 App 能看到的距离、时间和恢复次数。
   void updateNavMetrics(
     double estimated_time_remaining,
@@ -578,6 +698,12 @@ private:
     publishStatusLocked();
   }
 
+  std::string navigationFailureCode(const char * fallback)
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return navigation_failure_code_.empty() ? fallback : navigation_failure_code_;
+  }
+
   // 新导航任务开始前清空上一次任务残留的进度数字。
   void resetMetricsLocked()
   {
@@ -586,6 +712,9 @@ private:
     navigation_time_ = 0.0;
     number_of_recoveries_ = 0;
     current_waypoint_index_ = 0;
+    bt_failure_candidate_.clear();
+    navigation_failure_code_.clear();
+    bt_terminal_received_ = false;
   }
 
   // timer 或回调线程调用的公开发布入口：先加锁，再交给 Locked 版本组包。
@@ -598,6 +727,27 @@ private:
   // 调用者必须已持有 state_mutex_，避免同一批状态字段被交叉修改。
   void publishStatusLocked()
   {
+    if (navigation_active_) {
+      const auto obstacle = obstacle_.snapshot();
+      if (plan_received_ && !pause_requested_ &&
+        ((obstacle.unavailable && obstacle.fresh) ||
+        (obstacle_seen_blocked_ && obstacle.blocked && !obstacle.fresh)))
+      {
+        obstacle_signal_failed_ = true;
+      }
+      if (obstacle_signal_failed_) {
+        state_ = "blocked";
+      } else if (pause_requested_ || navigation_stopping_) {
+        state_ = "paused";
+      } else if (!plan_received_) {
+        state_ = "starting";
+      } else if (obstacle.blocked) {
+        obstacle_seen_blocked_ = obstacle_seen_blocked_ || obstacle.fresh;
+        state_ = obstacle_seen_blocked_ ? "blocked" : "starting";
+      } else {
+        state_ = "pursuing";
+      }
+    }
     NavStatus status;
     status.header.stamp = this->now();
     status.header.frame_id = frame_id_;
@@ -620,7 +770,17 @@ private:
   std::mutex state_mutex_;
   bool navigation_active_{false};
   bool pause_requested_{false};
+  bool plan_received_{false};
+  bool obstacle_seen_blocked_{false};
+  bool obstacle_signal_failed_{false};
+  bool navigation_stopping_{false};
+  rclcpp::Time planning_started_at_;
+  bxi_nav::ObstacleSignal obstacle_;
   std::string state_{"idle"};
+  std::string bt_failure_candidate_;
+  std::string navigation_failure_code_;
+  bool bt_terminal_received_{false};
+  std::condition_variable bt_terminal_cv_;
   double distance_remaining_{0.0};
   double estimated_time_remaining_{0.0};
   double navigation_time_{0.0};
@@ -634,6 +794,8 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initialpose_pub_;
   // 订阅 Point-LIO 位姿。
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr plan_sub_;
+  rclcpp::Subscription<nav2_msgs::msg::BehaviorTreeLog>::SharedPtr bt_log_sub_;
   // 对 App 暴露的 service。
   rclcpp::Service<SetInitialPose>::SharedPtr init_service_;
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr pause_service_;

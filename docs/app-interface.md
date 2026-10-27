@@ -100,9 +100,13 @@ ros2 action send_goal /nav/goto bxi_nav_interfaces/action/NavGoto \
 NavGoto 状态流转：
 
 ```
-send goal -> navigating -> succeeded / canceled / failed
-                 |
-            pause(true) -> paused -> pause(false) -> navigating
+send goal -> starting -> pursuing -> succeeded
+                           |  ^
+                           v  |
+                          blocked
+
+pause(true) -> paused -> pause(false) -> starting
+任意执行阶段还可进入 canceled / failed
 ```
 
 ### 4.4 暂停与继续
@@ -136,13 +140,49 @@ ros2 topic echo --once /nav/pose
 
 | 字段 | 说明 |
 | --- | --- |
-| `state` | `idle` / `navigating` / `paused` / `succeeded` / `canceled` / `failed` |
+| `state` | `idle` / `starting` / `pursuing` / `blocked` / `succeeded` / `paused` / `canceled` / `failed` |
 | `distance_remaining` | 剩余距离 |
 | `estimated_time_remaining` | 预计剩余时间 |
 | `navigation_time` | 已导航时间 |
 | `number_of_recoveries` | 恢复行为次数 |
 
-`/nav/status` 为 latched topic，订阅后立即收到最新状态，之后变化时推送。
+`/nav/status` 为 latched topic，订阅后立即收到最新状态，并以 10 Hz 补发。
+`starting` 表示已接受目标、正在等待或规划路径；收到当前目标的非空全局路径后进入
+`pursuing`。避障模块确认停车时进入 `blocked`，障碍解除后恢复 `pursuing`。
+普通静止、避障减速和绕行不单独视为阻塞。仅 Nav2 成功结果进入 `succeeded`，
+取消、失败分别保持 `canceled`、`failed`，不会触发到点播报。
+
+巡游每个点通过 `/nav/goto` 下发，均具有上述状态。原生 `/nav/follow_waypoints`
+的 `succeeded` 表示整个多点 action 成功；中间点仍通过 action feedback 的
+`current_index` 表示。播报端应对状态变化去重：进入 `blocked` 播报阻塞，
+`blocked -> pursuing` 播报恢复，进入 `succeeded` 播报到达。
+
+内部 `/nav/obstacle_state`（`std_msgs/UInt8`）由 Humble Collision Monitor
+适配节点输出：`0` 清障、`1` 障碍阻塞、`2` 传感器数据不可用；未知值按不可用处理。
+雷达缺失、超时、无有效测量或 TF 失败时，安全速度输出保持零，不得发布清障。
+确认阻塞时控制器保持零速度，进展检查按实际阻塞起止时间累计扣除等待，
+每条内部信号最多覆盖后续 0.5 秒，阻塞/解除交替不会额外扣除未阻塞时间。
+执行期间传感器数据不可用，或已进入 `blocked` 后内部信号过期，均不视为障碍解除：
+停止 Nav2 进展检查的超时豁免并请求取消底层目标。取消期间保持 `blocked`、
+锁定 `/cmd_vel_safe` 为零且保留导航槽位；取消被拒绝会重试，未收到响应或终态时
+继续停车等待，不因等待超过 5 秒释放槽位。确认 Nav2 目标结束后才报告 `failed`。
+迟到的清障消息不会恢复已进入故障取消的任务。正常解除必须收到明确的清障信号。
+人工暂停、取消也等待旧 Nav2 目标结束，才能重发目标或释放槽位。
+收到 `succeeded`、`canceled` 或 `failed` 终态后释放任务停车锁，允许后续 RViz
+直接导航；雷达有效性和避障检查始终生效。`starting` 不会提前解除已有停车锁。
+人工取消等待期间可呈现 `paused`。目标发送后 5 秒仍无接受确认时，也进入
+`paused` 并保留槽位；迟到接受后先取消目标，确认结束后才报告 `failed`。
+`bxi_rc_ros2` 巡游执行器也从航点/导航槽位等待预算中扣除阻塞时间，
+保留阻塞前剩余预算；上游状态中断超过 1 秒后不再延长预算。
+语音、动作 ACK 等超时不受影响。`navigation_time` 和 action `total_time`
+仍为原始经过时间，不用作已扣除等待时间的任务超时计时。
+
+`app_nav_gateway` 与 Nav2 使用相同的 `use_sim_time`，路径时间戳和等待计时
+在仿真中统一使用 `/clock`。
+
+此状态词更新需要与 `bxi_rc_ros2` 网关及 App 一起升级；新版网关和 App
+同时接受旧版 `navigating` / `succeeded`，网关对外透传上游实际状态。
+App 将 `starting` / `pursuing` / `blocked` 视为活动导航，保留路径显示及暂停、取消入口。
 
 ## 5. 建图接口
 

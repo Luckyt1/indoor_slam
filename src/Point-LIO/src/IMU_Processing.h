@@ -2,6 +2,7 @@
 #include <math.h>
 
 #include <cmath>
+#include <vector>
 // #include <deque>
 // #include <mutex>
 // #include <thread>
@@ -39,6 +40,8 @@ public:
   void Process(const MeasureGroup & meas, PointCloudXYZI::Ptr pcl_un_);
   void set_gyr_cov(const V3D & scaler);
   void set_acc_cov(const V3D & scaler);
+  bool initialize_gravity(
+    const std::vector<double> & configured_gravity, Eigen::Matrix3d & rot);
   void Set_init(Eigen::Vector3d & tmp_gravity, Eigen::Matrix3d & rot);
 
   MD(12, 12) state_cov = MD(12, 12)::Identity();

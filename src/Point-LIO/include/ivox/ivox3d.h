@@ -5,8 +5,6 @@
 #ifndef FASTER_LIO_IVOX3D_H
 #define FASTER_LIO_IVOX3D_H
 
-#include <glog/logging.h>
-
 #include <list>
 #include <thread>
 #include <unordered_map>

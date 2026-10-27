@@ -15,16 +15,14 @@ collision_monitor:
     base_shift_correction: false
     stop_pub_timeout: 1.0
 
-    # A front-only hard guard protects people from noisy approach/normal
-    # transitions. Autonomous navigation itself is forward-only.
+    # Let MPPI steer around nearby obstacles while retaining enough distance
+    # for the delayed scan and walking controller to stop safely.
     polygons: [FrontStop, NearStop]
     FrontStop:
       type: polygon
       points: [0.20, -0.30, 0.35, -0.38, 0.65, -0.30, 0.75, 0.00,
                0.65, 0.30, 0.35, 0.38, 0.20, 0.30]
       action_type: stop
-      # Humble stops when the count is greater than max_points: 1 therefore
-      # rejects a lone dust return but stops on two adjacent human returns.
       max_points: 1
       visualize: true
       polygon_pub_topic: /collision_monitor/front_stop

@@ -28,6 +28,7 @@
 #include <chrono>
 #include <iostream>
 #include <limits>
+#include <utility>
 
 namespace livox_ros {
 
@@ -146,7 +147,7 @@ void PubHandler::OnLivoxLidarPointCloudCallback(uint32_t handle, const uint8_t d
   packet.raw_data.insert(packet.raw_data.end(), data->data, data->data + length);
   {
     std::unique_lock<std::mutex> lock(self->packet_mutex_);
-    self->raw_packet_queue_.push_back(packet);
+    self->raw_packet_queue_.push_back(std::move(packet));
   }
     self->packet_condition_.notify_one();
 
@@ -237,7 +238,7 @@ void PubHandler::RawDataProcess() {
           continue;
         }
       }
-      raw_data = raw_packet_queue_.front();
+      raw_data = std::move(raw_packet_queue_.front());
       raw_packet_queue_.pop_front();
     }
     uint32_t id = 0;

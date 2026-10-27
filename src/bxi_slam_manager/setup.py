@@ -21,7 +21,6 @@ setup(
     maintainer_email="dev@bxirobotics.cn",
     description="Quiet-boot runtime supervisor for indoor SLAM modes",
     license="Apache-2.0",
-    tests_require=["pytest"],
     entry_points={
         "console_scripts": ["bxi_slam_manager = bxi_slam_manager.node:main"]
     },

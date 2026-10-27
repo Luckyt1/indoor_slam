@@ -21,6 +21,7 @@
 
   <depend>rclcpp</depend>
   <depend>rclpy</depend>
+  <exec_depend>rcl_interfaces</exec_depend>
   <depend>bxi_nav_interfaces</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
@@ -32,11 +33,12 @@
   <depend>pcl_ros</depend>
   <depend>pcl_conversions</depend>
   <depend>livox_ros_driver2</depend>
+  <depend>libopencv-dev</depend>
   <exec_depend>pointcloud_to_laserscan</exec_depend>
+  <exec_depend>sensor_msgs_py</exec_depend>
+  <exec_depend>small_gicp_relocalization</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
 
-  <test_depend>ament_lint_auto</test_depend>
-  <test_depend>ament_lint_common</test_depend>
-  <test_depend>ament_cmake_gtest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

@@ -1,0 +1,5 @@
+<library path="obstacle_progress_checker">
+  <class type="bxi_nav::ObstacleProgressChecker" base_class_type="nav2_core::ProgressChecker">
+    <description>Pose progress checker excluding confirmed obstacle stops.</description>
+  </class>
+</library>

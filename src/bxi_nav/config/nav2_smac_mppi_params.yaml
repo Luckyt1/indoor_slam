@@ -1,0 +1,282 @@
+# 生产环境唯一使用的 Nav2 配置：SmacPlanner2D 负责全局栅格规划，
+# GoalRotationShimController 负责起步/到点转向，MPPIForward 负责局部路径跟踪。
+# 本配置没有横移、DWB 或 velocity_smoother 备用链路。
+bt_navigator:
+  ros__parameters:
+    use_sim_time: false                      # false：使用系统时间；仿真时由启动参数统一覆盖
+    global_frame: map                       # 行为树导航使用的全局参考坐标系
+    robot_base_frame: base_link             # 机器人本体坐标系
+    odom_topic: /nav/odom                   # 行为树读取机器人速度的里程计话题
+    bt_loop_duration: 10                    # 行为树主循环周期，单位：ms
+    default_server_timeout: 20              # BT 动作/服务节点等待服务器响应的默认超时，单位：ms
+    wait_for_service_timeout: 1000          # bt_navigator 启动时等待依赖服务的超时，单位：ms
+
+    # 这两个键必须在源 YAML 中存在，Humble 的 RewrittenYaml 才能在启动时
+    # 替换为 bxi_nav 安装目录中的 Smac + MPPI 行为树。若删除，bt_navigator
+    # 会静默使用 Nav2 默认行为树，并请求本配置未加载的 "GridBased" 规划器。
+    default_nav_to_pose_bt_xml: ''          # 启动时替换为单目标导航行为树路径
+    default_nav_through_poses_bt_xml: ''    # 启动时替换为多目标导航行为树路径
+
+    # 行为树会动态加载的节点插件库；名称必须与行为树 XML 中使用的节点匹配。
+    plugin_lib_names:
+      - nav2_compute_path_to_pose_action_bt_node          # 计算到单个目标的全局路径
+      - nav2_compute_path_through_poses_action_bt_node    # 计算经过多个目标的全局路径
+      - nav2_follow_path_action_bt_node                   # 调用控制器跟随路径
+      - nav2_spin_action_bt_node                          # 调用原地旋转恢复动作
+      - nav2_wait_action_bt_node                          # 调用等待恢复动作
+      - nav2_clear_costmap_service_bt_node                # 调用清除代价地图服务
+      - nav2_goal_reached_condition_bt_node               # 判断目标是否已到达
+      - nav2_goal_updated_condition_bt_node               # 判断导航目标是否更新
+      - nav2_is_path_valid_condition_bt_node              # 判断当前全局路径是否仍有效
+      - nav2_recovery_node_bt_node                        # 组织主流程和恢复流程
+      - nav2_round_robin_node_bt_node                     # 轮询选择恢复动作
+      - nav2_navigate_through_poses_action_bt_node        # 多目标导航动作服务器节点
+      - nav2_navigate_to_pose_action_bt_node              # 单目标导航动作服务器节点
+      - nav2_remove_passed_goals_action_bt_node           # 从多目标列表移除已通过的目标
+      - nav2_controller_cancel_bt_node                    # 取消 FollowPath 控制动作
+      - nav2_wait_cancel_bt_node                          # 取消 Wait 恢复动作
+      - nav2_spin_cancel_bt_node                          # 取消 Spin 恢复动作
+
+bt_navigator_navigate_through_poses_rclcpp_node:
+  ros__parameters:
+    use_sim_time: false                      # 与 bt_navigator 主节点使用相同时间源
+bt_navigator_navigate_to_pose_rclcpp_node:
+  ros__parameters:
+    use_sim_time: false                      # 与 bt_navigator 主节点使用相同时间源
+
+controller_server:
+  ros__parameters:
+    use_sim_time: false                      # false：使用系统时间；仿真时由启动参数统一覆盖
+    controller_frequency: 20.0               # 控制器运行频率，单位：Hz
+    min_x_velocity_threshold: 0.01           # 里程计 X 速度绝对值低于该值时按 0 处理，单位：m/s
+    min_y_velocity_threshold: 0.01           # 里程计 Y 速度绝对值低于该值时按 0 处理，单位：m/s
+    min_theta_velocity_threshold: 0.001      # 里程计角速度绝对值低于该值时按 0 处理，单位：rad/s
+    failure_tolerance: 1.0                   # 连续无法生成有效速度指令的最大容忍时间，单位：s
+    odom_topic: /nav/odom                    # 控制器读取当前速度反馈的里程计话题
+    speed_limit_topic: /speed_limit          # 接收 nav2_msgs/SpeedLimit 外部限速消息的话题
+
+    # 以下列表项是插件实例名，下方同名段落定义各实例的类型和参数。
+    progress_checker_plugin: progress_checker       # Humble 使用单数参数名；当前进展检查器
+    goal_checker_plugins: [general_goal_checker]    # 可供 FollowPath 选择的到点检查器
+    controller_plugins: [MPPIForward]               # 唯一启用的局部控制器
+
+    # 检查机器人是否持续取得导航进展
+    progress_checker:
+      plugin: bxi_nav::ObstacleProgressChecker  # 保留位移/转角检查，扣除障碍停车时间
+      required_movement_radius: 0.08         # 在允许时间内至少移动 8 cm
+      required_movement_angle: 0.15          # 或至少旋转 0.15 rad；满足任一项即视为有进展
+      # 人形机器人步态启动和延迟的激光里程计可能需要超过 2 秒，
+      # 才能体现出 8 cm / 0.15 rad 的运动，因此给予 5 秒时间，
+      # 避免有效的终点原地旋转被误判为无进展。
+      movement_time_allowance: 5.0           # 允许未达到上述位移/转角的最长时间，单位：s
+
+    # 判断机器人是否已经到达目标位姿
+    general_goal_checker:
+      plugin: nav2_controller::SimpleGoalChecker  # 用位置和朝向容差判断最终到点
+      stateful: true                         # 达到位置容差后保持位置已满足状态，只检查朝向
+      xy_goal_tolerance: 0.25                # 目标位置容差，单位：m
+      yaw_goal_tolerance: 0.30               # 目标朝向容差，单位：rad
+
+    MPPIForward:
+      # 路径方向使用最新 TF；终点停车采用 Nav2 正式到点检查，普通路径跟踪交给 MPPI。
+      plugin: bxi_nav::GoalRotationShimController
+      primary_controller: nav2_mppi_controller::MPPIController  # 实际采样并输出速度的控制器
+
+      # 使用 MPPI 跟踪路径；到达目标位置后停止平移并对齐最终朝向。
+      rotate_to_goal_heading: true           # 进入位置容差后停止平移，并对齐目标最终朝向
+      angular_dist_threshold: 0.30           # 新路径方向偏差超过该值时先原地转向，单位：rad
+      angular_disengage_threshold: 0.30      # 转向后进入同一容差才交给 MPPI，单位：rad
+      max_rotation_time: 20.0                # 连续原地对齐超时后交给导航恢复，反复换向不重置，单位：s
+
+      # 采样距离设置在 0.25 m 的目标位置容差以内，
+      # 使短路径在 MPPI 开始平移前也能先朝向路径方向。
+      forward_sampling_distance: 0.20        # 路径前向采样距离，单位：m
+
+      # 路径方向修正和终点朝向对齐使用相同的目标角速度。
+      rotate_to_heading_angular_vel: 0.8     # 原地旋转目标角速度，单位：rad/s
+
+      # 在第一个 20 Hz 控制周期内达到机器人实际有效的 0.8 rad/s 原地旋转指令。
+      max_angular_accel: 16.0                # 最大角加速度，单位：rad/s²
+      closed_loop: true                      # 角速度加速度限幅使用里程计反馈，而非上次下发值
+
+      motion_model: DiffDrive                # 差速模型；禁止横移，vy_max/vy_std 不参与全向运动
+
+      # MPPI 预测和采样参数：在路径跟踪过程中保持平移修正平缓。
+      time_steps: 56                         # 每条候选轨迹包含的预测时间步数
+      model_dt: 0.05                         # 单步时长，单位：s；总预测时域为 72×0.05=3.6 s
+      batch_size: 1000                       # 每次迭代采样的候选轨迹数量
+      iteration_count: 1                     # 每个控制周期的优化轮数；增加会明显提高 CPU 开销
+      temperature: 0.3                       # 采样权重温度；越小越集中选择最低代价轨迹
+      gamma: 0.015                           # 控制输入代价权重；平衡轨迹代价与控制能耗/平滑性
+
+      # 控制速度范围
+      vx_max: 0.5                            # 最大前进速度，单位：m/s
+      vx_min: 0.0                            # 最小前进速度；禁止主动倒车
+      vy_max: 0.0                            # 最大横向速度；差速机器人不允许横移
+      wz_max: 1.0                            # 最大角速度，单位：rad/s
+
+      # 控制量采样噪声的标准差；越大探索范围越广，但候选控制变化也更大。
+      vx_std: 0.35                           # 前进速度采样标准差，单位：m/s
+      vy_std: 0.0                            # 横向速度采样标准差；差速模型设为 0，单位：m/s
+      wz_std: 0.5                            # 角速度采样标准差，单位：rad/s
+
+      retry_attempt_limit: 1                 # 优化失败后重置并重试的最大次数
+      prune_distance: 1.5                    # 从机器人附近搜索并裁剪已通过路径的距离范围，单位：m
+
+      # Point-LIO 输出的位姿时间戳对应激光雷达测量时刻。
+      # 与代价地图保持相同的 TF 容忍时间，避免短暂传感器延迟
+      # 导致路径跟踪或原地旋转中止。
+      transform_tolerance: 0.5               # TF 变换时间容差，单位：s
+      visualize: false                       # 是否发布候选轨迹；启动参数可覆盖，开启会增加计算/带宽
+
+      # MPPI 轨迹评分器列表
+      critics: [ConstraintCritic, CostCritic, GoalCritic, PathFollowCritic]
+
+      # 约束评分器：惩罚违反运动学和速度约束的轨迹
+      ConstraintCritic:
+        cost_power: 1                        # 评分项指数；1 为线性，增大后非线性放大高代价
+        cost_weight: 4.0                     # 运动学约束惩罚权重
+
+      # 代价地图评分器：避开障碍物和高代价区域
+      CostCritic:
+        cost_power: 1                        # 评分项指数；1 为线性，增大后更排斥高代价轨迹
+        cost_weight: 5.0                     # 高代价区域惩罚权重；越大越倾向远离障碍
+        critical_cost: 300.0                 # 轮廓进入可能内切碰撞区域时采用的严重惩罚值
+        collision_cost: 1000000.0            # 确认与致命障碍碰撞时采用的惩罚值
+        near_goal_distance: 0.5              # 进入该目标距离后降低一般障碍代价影响，单位：m
+        # true：按 URDF 生成的完整多边形轮廓检测碰撞；计算量高于仅检查中心点，
+        # 但不会把非对称 ELF3 机身误当作圆形机器人，且接近目标时仍会检查碰撞。
+        consider_footprint: true
+
+      # 目标评分器：推动候选轨迹接近目标位置
+      GoalCritic:
+        cost_power: 1                        # 评分项指数；1 为线性目标距离惩罚
+        cost_weight: 5.0                     # 驱动轨迹接近目标位置的权重
+        threshold_to_consider: 1.4           # 距离目标小于该值时启用 GoalCritic，单位：m
+
+      # 路径跟随评分器：远离目标时推动轨迹沿全局路径向前，允许为动态障碍适当偏离。
+      PathFollowCritic:
+        cost_power: 1                        # 评分项指数；1 为线性路径跟随惩罚
+        cost_weight: 5.0                     # 向路径前方追踪点推进的权重
+        offset_from_furthest: 6              # 从候选轨迹最远到达的路径点再向前取 6 个点
+        threshold_to_consider: 1.4           # 距离目标大于该值时启用；近目标时交给 GoalCritic
+
+behavior_server:
+  ros__parameters:
+    use_sim_time: false                      # false：使用系统时间；仿真时由启动参数统一覆盖
+    costmap_topic: local_costmap/costmap_raw # 恢复行为读取的局部代价地图话题
+    footprint_topic: local_costmap/published_footprint  # 恢复行为读取的机器人轮廓话题
+    cycle_frequency: 10.0                    # 行为执行循环频率，单位：Hz
+    behavior_plugins: [wait]                 # 仅加载等待；不提供 spin/backup 等恢复动作
+    wait:
+      plugin: nav2_behaviors/Wait            # 等待时长由 Wait 动作请求指定
+    global_frame: odom                       # 行为执行使用的固定参考坐标系
+    robot_base_frame: base_link              # 机器人本体坐标系
+    transform_tolerance: 0.1                 # 查询行为所需 TF 的时间容差，单位：s
+    simulate_ahead_time: 2.0                 # 运动类行为碰撞预测的前瞻时间，单位：s
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      use_sim_time: false                    # false：使用系统时间；仿真时由启动参数统一覆盖
+      global_frame: odom                     # 局部地图固定在连续的里程计坐标系
+      robot_base_frame: base_link            # 机器人本体坐标系
+      update_frequency: 10.0                 # 更新内部代价数据的频率，单位：Hz
+      publish_frequency: 2.0                 # 发布代价地图的频率，单位：Hz
+      rolling_window: true                   # 地图窗口随机器人移动，始终覆盖机器人周围区域
+      width: 5                              # 滚动窗口宽度，单位：m
+      height: 5                             # 滚动窗口高度，单位：m
+      resolution: 0.05                       # 栅格分辨率，单位：m/格
+      transform_tolerance: 0.5               # 查询机器人位姿 TF 的时间容差，单位：s
+
+      # footprint 由 elf3.urdf 各 <collision> 网格在零位姿投影得到；多边形本身内缩了
+      # 30 mm，这里用 padding 恢复该安全余量；局部代价地图与 MPPI 负责避障。
+      footprint_padding: 0.03                # 在规划碰撞轮廓外恢复 30 mm 安全余量，单位：m
+      # base_link 坐标系下的机器人多边形顶点 [x, y]，单位：m。
+      footprint: "[[-0.077,-0.066],[-0.061,-0.131],[-0.038,-0.163],[-0.024,-0.178],[0.252,-0.188],[0.375,-0.177],[0.383,-0.143],[0.383,0.143],[0.375,0.177],[0.257,0.188],[-0.025,0.178],[-0.040,0.162],[-0.061,0.132],[-0.077,0.066]]"
+
+      # 局部代价地图保留实时雷达障碍，用于 MPPI 近场避障。
+      plugins: [obstacle_layer, inflation_layer]
+      obstacle_layer:
+        plugin: nav2_costmap_2d::ObstacleLayer  # 用实时传感器观测标记/清除动态障碍
+        # LaserScan 点转换到 odom 后可能因雷达前倾而出现负高度，故保留至 -1 m。
+        min_obstacle_height: -1.0            # 障碍层接受的最低点高度，单位：m
+        footprint_clearing_enabled: true     # 清除机器人当前轮廓内部的残留障碍格
+        observation_sources: scan            # 本层使用的传感器源名称列表
+        scan:
+          topic: /scan                       # 激光扫描输入话题
+          max_obstacle_height: 0.4           # 用于标障/清障的点最高高度，单位：m
+          min_obstacle_height: -1.0          # 用于标障/清障的点最低高度，单位：m
+          clearing: true                     # 沿激光射线把无遮挡区域清为空闲
+          marking: true                      # 把有效激光端点标记为障碍
+          data_type: LaserScan               # 输入消息类型
+          # 覆盖实测扫描延迟和数帧稀疏 Livox 数据；观测过期后，无穷远射线仍可清障。
+          inf_is_valid: true                 # 将 +Inf 测距视作有效最大量程射线用于清障
+          observation_persistence: 1.5       # 单帧观测在缓存中保留的时间，单位：s
+          raytrace_max_range: 5.0            # 清除自由空间的最大射线距离，单位：m
+          obstacle_max_range: 4.5            # 标记障碍的最大距离，单位：m
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer  # 在障碍周围生成连续衰减代价
+        # 0.55 m 大于约 0.415 m 的最大轮廓半径，在轮廓外保留约 0.13 m 柔性代价梯度。
+        inflation_radius: 0.25               # 从障碍向外传播代价的半径，单位：m
+        cost_scaling_factor: 1.0             # 指数衰减因子；形成明确梯度并避免过宽高代价区
+      always_send_full_costmap: false        # 基准帧由 transient-local 恢复，平时只发增量以避免卡顿
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      use_sim_time: false                    # false：使用系统时间；仿真时由启动参数统一覆盖
+      global_frame: map                      # 全局地图固定在定位系统的 map 坐标系
+      robot_base_frame: base_link            # 机器人本体坐标系
+      update_frequency: 2.0                  # 更新内部代价数据的频率，单位：Hz
+      publish_frequency: 1.0                 # 不周期发布全局代价图；内部数据仍按 update_frequency 更新
+      resolution: 0.05                       # 栅格分辨率，单位：m/格
+      track_unknown_space: true              # 保留未知栅格；下方规划器仍禁止穿越未知区
+      transform_tolerance: 0.5               # 查询机器人位姿 TF 的时间容差，单位：s
+      footprint_padding: 0.0                 # 不在多边形轮廓外额外扩张，单位：m
+      # 与局部代价地图使用同一 base_link 多边形轮廓，顶点单位：m。
+      footprint: "[[-0.077,-0.066],[-0.061,-0.131],[-0.038,-0.163],[-0.024,-0.178],[0.252,-0.188],[0.375,-0.177],[0.383,-0.143],[0.383,0.143],[0.375,0.177],[0.257,0.188],[-0.025,0.178],[-0.040,0.162],[-0.061,0.132],[-0.077,0.066]]"
+
+      # 全局代价地图接收实时雷达障碍，供全局规划绕开动态占用区域。
+      plugins: [static_layer, obstacle_layer, inflation_layer]
+      static_layer:
+        plugin: nav2_costmap_2d::StaticLayer  # 提供全局静态占据栅格和 App 禁行区
+        map_subscribe_transient_local: true   # 使用持久化 QoS，启动后也能收到最后一张地图
+      obstacle_layer:
+        plugin: nav2_costmap_2d::ObstacleLayer  # 用实时传感器观测标记/清除动态障碍
+        footprint_clearing_enabled: true     # 清除机器人当前轮廓内部的残留障碍格
+        observation_sources: scan            # 本层使用的传感器源名称列表
+        scan:
+          topic: /scan                       # 激光扫描输入话题
+          max_obstacle_height: 0.4           # 用于标障/清障的点最高高度，单位：m
+          min_obstacle_height: -1.0          # 用于标障/清障的点最低高度，单位：m
+          clearing: true                     # 沿激光射线把无遮挡区域清为空闲
+          marking: true                      # 把有效激光端点标记为障碍
+          data_type: LaserScan               # 输入消息类型
+          inf_is_valid: true                 # 将 +Inf 测距视作有效最大量程射线用于清障
+          observation_persistence: 1.5       # 单帧观测在缓存中保留的时间，单位：s
+          raytrace_max_range: 4.0            # 清除自由空间的最大射线距离，单位：m
+          obstacle_max_range: 3.0            # 标记障碍的最大距离，单位：m
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer  # 在障碍周围生成连续衰减代价
+        # 让通道两侧的代价梯度重叠，引导全局路径靠近最大净空中心线；膨胀区并非致命区。
+        inflation_radius: 0.9                # 从障碍向外传播代价的半径，单位：m
+        cost_scaling_factor: 1.0             # 指数衰减因子；越大衰减越快、高代价带越窄
+      always_send_full_costmap: false        # 若临时启用发布，也只发增量而不周期重绘整图
+
+planner_server:
+  ros__parameters:
+    use_sim_time: false                      # false：使用系统时间；仿真时由启动参数统一覆盖
+    expected_planner_frequency: 0.0          # 全局规划非周期执行，关闭周期频率告警
+    planner_plugins: [SmacPlanner]           # 唯一启用的全局规划器实例名
+
+    # 基于代价的二维 A* 栅格搜索；不是 Hybrid-A*/Lattice，无需运动基元文件。
+    SmacPlanner:
+      plugin: nav2_smac_planner/SmacPlanner2D  # Humble 插件类型使用“/”分隔
+      tolerance: 0.25                       # 精确目标不可达时允许选择附近可达终点，单位：m
+      allow_unknown: false                  # 禁止路径穿越全局代价地图中的未知栅格
+      max_iterations: 1000000               # 单次 A* 搜索允许展开的最大迭代次数
+      max_on_approach_iterations: 1000       # 进入目标容差范围后继续寻找更优终点的迭代上限
+      max_planning_time: 5.0                 # 单次规划允许使用的最长时间，单位：s
+      cost_travel_multiplier: 2.0            # 栅格代价权重；越大越远离障碍，但可能增加绕行
+      use_final_approach_orientation: false  # false：路径末端保持请求的目标朝向

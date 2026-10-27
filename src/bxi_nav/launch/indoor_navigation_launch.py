@@ -13,23 +13,14 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time')
     autostart = LaunchConfiguration('autostart')
     rviz = LaunchConfiguration('rviz')
-    params_file = LaunchConfiguration('params_file')
+    controller_visualize = LaunchConfiguration('controller_visualize')
     nav_share_dir = get_package_share_directory('nav')
-    default_params_file = os.path.join(
-        nav_share_dir, 'config', 'nav2_params.yaml')
     scan_params_file = os.path.join(nav_share_dir, 'config', 'scan_params.yaml')
     collision_monitor_params_file = os.path.join(
         nav_share_dir, 'config', 'collision_monitor_params.yaml')
-    nav2_launch = os.path.join(
-        get_package_share_directory('nav2_bringup'),
-        'launch',
-        'navigation_launch.py'
-    )
-    rviz_config = os.path.join(
-        get_package_share_directory('nav2_bringup'),
-        'rviz',
-        'nav2_default_view.rviz'
-    )
+    direct_cmd_vel_nav_launch = os.path.join(
+        nav_share_dir, 'launch', 'navigation_direct_cmd_vel_launch.py')
+    rviz_config = os.path.join(nav_share_dir, 'config', 'nav2_test.rviz')
     return LaunchDescription([
         DeclareLaunchArgument(
             'map',
@@ -52,19 +43,18 @@ def generate_launch_description():
             description='Whether to start RViz'
         ),
         DeclareLaunchArgument(
-            'params_file',
-            default_value=default_params_file,
-            description='Nav2 parameter file (defaults to the ported indoor_slam tuning)'
+            'controller_visualize',
+            default_value='false',
+            description='Publish MPPI trajectories for test visualization'
         ),
         GroupAction(actions=[
             SetRemap(src='/plan', dst='/debug/plan'),
             IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(nav2_launch),
+                PythonLaunchDescriptionSource(direct_cmd_vel_nav_launch),
                 launch_arguments={
-                    'params_file': params_file,
                     'use_sim_time': use_sim_time,
                     'autostart': autostart,
-                    'use_composition': 'False',
+                    'controller_visualize': controller_visualize,
                 }.items()),
         ]),
         # Point-LIO publishes its estimator-native twist in the upside-down
@@ -76,57 +66,18 @@ def generate_launch_description():
             name='nav_odom',
             output='screen',
             parameters=[{
+                'use_sim_time': use_sim_time,
                 'input_topic': '/aft_mapped_to_init',
                 'output_topic': '/nav/odom',
                 'robot_base_frame': 'base_link',
             }],
         ),
-        # indoor_slam's local planner consumes this rolling terrain cloud for
-        # footprint/path collision checks.  Keep its tuned parameters while
-        # using the corrected /nav/odom integration topic from this workspace.
+        # Keep the near-field safety guard outside Nav2's controller lifecycle:
+        # it is the only publisher of /cmd_vel_safe, which the robot gateway
+        # accepts.
         Node(
             package='nav',
-            executable='terrain_analysis',
-            name='terrain_analysis',
-            output='screen',
-            parameters=[{
-                'odometryTopic': '/nav/odom',
-                'laserCloudTopic': '/cloud_registered',
-                'terrainMapTopic': '/terrain_map',
-                'scanVoxelSize': 0.05,
-                'decayTime': 1.0,
-                'noDecayDis': 0.0,
-                'clearingDis': 8.0,
-                'useSorting': False,
-                'quantileZ': 0.25,
-                'considerDrop': True,
-                'limitGroundLift': False,
-                'maxGroundLift': 0.15,
-                'clearDyObs': True,
-                'minDyObsDis': 0.0,
-                'minDyObsAngle': 0.0,
-                'minDyObsRelZ': 0.0,
-                'absDyObsRelZThre': -0.7,
-                'minDyObsVFOV': -16.0,
-                'maxDyObsVFOV': 16.0,
-                'minDyObsPointNum': 5,
-                'noDataObstacle': False,
-                'noDataBlockSkipNum': 0,
-                'minBlockPointNum': 5,
-                'vehicleHeight': 1.0,
-                'voxelPointUpdateThre': 50,
-                'voxelTimeUpdateThre': 1.0,
-                'minRelZ': -1.0,
-                'maxRelZ': 0.4,
-                'disRatioZ': 0.2,
-            }]
-        ),
-        # Keep the near-field safety guard after indoor_slam's velocity
-        # smoother. It remains the only publisher of /cmd_vel_safe, which the
-        # robot gateway accepts, and fails closed when scan data becomes stale.
-        Node(
-            package='nav2_collision_monitor',
-            executable='collision_monitor',
+            executable='collision_monitor_with_status',
             name='collision_monitor',
             output='screen',
             emulate_tty=True,
@@ -175,6 +126,7 @@ def generate_launch_description():
             name='app_nav_gateway',
             output='screen',
             parameters=[{
+                'use_sim_time': use_sim_time,
                 'frame_id': 'map',
                 'odom_topic': '/nav/odom',
                 'robot_base_frame': 'base_link',
@@ -191,7 +143,7 @@ def generate_launch_description():
             ],
             # 该文件同时供 SLAM manager 的独立 scan 节点使用，避免两个入口
             # 的量程悄悄漂移。
-            parameters=[scan_params_file]
+            parameters=[scan_params_file, {'use_sim_time': use_sim_time}]
         ),
         Node(
             condition=IfCondition(rviz),

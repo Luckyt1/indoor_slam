@@ -16,6 +16,8 @@
 #define SMALL_GICP_RELOCALIZATION__SMALL_GICP_RELOCALIZATION_HPP_
 
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +33,7 @@
 #include "small_gicp/pcl/pcl_point.hpp"
 #include "small_gicp/registration/reduction_omp.hpp"
 #include "small_gicp/registration/registration.hpp"
+#include "small_gicp_relocalization/scan_context.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_broadcaster.h"
 #include "tf2_ros/transform_listener.h"
@@ -44,7 +47,11 @@ public:
   explicit SmallGicpRelocalizationNode(const rclcpp::NodeOptions & options);
 
 private:
+  friend struct ScanContextLocalizationTest;
   void registeredPcdCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+  void scanContextPcdCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+  void attemptScanContextRelocalization();
+  void clearScanContextConfirmation();
   // 启动时解析一次 base->lidar 先验地图变换 (随后热换图复用)。
   void resolvePriorMapTransform();
   // 加载/热换先验地图: 读 PCD → 变换 → 降采样 → 建树 → 估协方差, 全部成功
@@ -57,17 +64,24 @@ private:
     const std::shared_ptr<nav2_msgs::srv::LoadMap::Request> request,
     std::shared_ptr<nav2_msgs::srv::LoadMap::Response> response);
   void performRegistration();
+  // 对已计算协方差且仍新鲜的源云做局部三维精配准；不执行 SC 确认。
+  void refineRegistration();
+  // 按最终三维位姿重算 GICP 对应点与评分，供粗配准和连续跟踪共用。
+  void evaluateRegistration(
+    const pcl::PointCloud<pcl::PointCovariance> & source, small_gicp::RegistrationResult & result);
   void publishTransform();
+  void setTransformTarget(const Eigen::Isometry3d & transform, bool snap);
   void publishGlobalMap();
   void publishRelocState();
   void initialPoseCallback(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg);
-  // /initialpose 多假设朝向搜索: 以给定位置为中心均匀撒 yaw 种子做粗配准,
+  // /initialpose 多假设朝向搜索: 保留完整位姿，仅均匀改变 yaw 种子做三维粗配准,
   // 取内点率最优者作为种子位姿; 无缓存扫描或搜索失败时原样返回给定位姿。
   Eigen::Isometry3d searchYawHypotheses(
     const Eigen::Isometry3d & map_to_odom_guess, const Eigen::Isometry3d & map_to_robot_base,
     const Eigen::Isometry3d & odom_to_robot_base);
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pcd_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr scan_context_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_sub_;
 
   int num_threads_;
@@ -89,6 +103,8 @@ private:
   // Future dating for map->odom, matching the standard localization TF
   // contract so consumers querying at "now" do not outrun delayed scans.
   double transform_publish_tolerance_;
+  double max_translation_correction_step_;
+  double max_rotation_correction_step_;
   bool last_published_reloc_required_;
   rclcpp::Time last_accepted_time_;
   double last_fitness_score_;
@@ -99,9 +115,30 @@ private:
   int initial_pose_yaw_hypotheses_;
   // 每个朝向假设的粗配准迭代上限 (一次性突发, 控制总耗时)。
   int initial_pose_search_iterations_;
-  // 退化检测: Hessian 平移块 λmin/λmax 低于该值时抑制弱方向平移分量; <=0 关闭。
+  // 退化检测: 三维 Hessian 平移块 λ/λmax 低于该值时抑制该方向增量; <=0 关闭。
   double degeneracy_min_eigen_ratio_;
   std::vector<double> init_pose_;
+
+  bool scan_context_enabled_;
+  std::string scan_context_input_topic_;
+  double scan_context_query_interval_;
+  int scan_context_max_candidates_;
+  double scan_context_max_distance_;
+  double scan_context_min_overlap_;
+  double scan_context_min_inlier_ratio_;
+  double scan_context_max_fitness_score_;
+  double scan_context_min_translation_eigen_ratio_;
+  int scan_context_confirmation_count_;
+  double scan_context_confirmation_translation_;
+  double scan_context_confirmation_rotation_;
+  std::optional<scan_context::Database> scan_context_database_;
+  scan_context::ScanWindow scan_context_window_;
+  rclcpp::Time last_scan_context_attempt_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time last_manual_seed_time_{0, 0, RCL_ROS_TIME};
+  std::int64_t last_scan_context_query_stamp_ = 0;
+  std::optional<Eigen::Isometry3d> pending_scan_context_correction_;
+  std::int64_t pending_scan_context_stamp_ = 0;
+  int pending_scan_context_confirmations_ = 0;
 
   std::string map_frame_;
   std::string odom_frame_;
@@ -114,15 +151,22 @@ private:
   rclcpp::Time last_scan_time_;
   Eigen::Isometry3d result_t_;
   Eigen::Isometry3d previous_result_t_;
+  std::mutex transform_mutex_;
+  Eigen::Isometry3d target_transform_;
+  Eigen::Isometry3d published_transform_;
+  bool has_transform_ = false;
   // 启动时解析的先验地图坐标变换 (odom←lidar_odom); 热换图复用, 不再查 TF。
   Eigen::Affine3d prior_map_transform_;
 
+  pcl::PointCloud<pcl::PointXYZ>::Ptr scan_;
   pcl::PointCloud<pcl::PointXYZ>::Ptr accumulated_cloud_;
   pcl::PointCloud<pcl::PointCovariance>::Ptr target_;
   pcl::PointCloud<pcl::PointCovariance>::Ptr source_;
   // 最近一帧协方差已就绪的源点云 —— /initialpose 朝向搜索直接复用,
   // 不必等下一个配准周期。
   pcl::PointCloud<pcl::PointCovariance>::Ptr last_source_;
+  // 缓存源云自身的时间戳；新收到但尚未处理的扫描不得延长其有效期。
+  rclcpp::Time last_source_time_{0, 0, RCL_ROS_TIME};
 
   std::shared_ptr<small_gicp::KdTree<pcl::PointCloud<pcl::PointCovariance>>> target_tree_;
   std::shared_ptr<
@@ -132,6 +176,7 @@ private:
   rclcpp::TimerBase::SharedPtr transform_timer_;
   rclcpp::TimerBase::SharedPtr register_timer_;
   rclcpp::TimerBase::SharedPtr reloc_state_timer_;
+  rclcpp::CallbackGroup::SharedPtr transform_callback_group_;
 
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;

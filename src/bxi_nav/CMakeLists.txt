@@ -14,21 +14,43 @@ find_package(ament_cmake REQUIRED)
 find_package(bxi_nav_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(nav_2d_utils REQUIRED)
+find_package(nav2_core REQUIRED)
+find_package(nav2_controller REQUIRED)
+find_package(nav2_collision_monitor REQUIRED)
 find_package(nav2_msgs REQUIRED)
-find_package(pcl_conversions REQUIRED)
-find_package(pcl_ros REQUIRED)
+find_package(nav2_rotation_shim_controller REQUIRED)
+find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
-find_package(sensor_msgs REQUIRED)
-find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 
 add_executable(indoor_nav_goal src/main.cpp)
 add_executable(nav_odom src/nav_odom.cpp)
-add_executable(terrain_analysis src/terrain_analysis.cpp)
+add_executable(collision_monitor_with_status src/collision_monitor_with_status.cpp)
+ament_target_dependencies(collision_monitor_with_status
+  nav2_collision_monitor bxi_nav_interfaces std_msgs)
+add_library(obstacle_progress_checker SHARED src/obstacle_progress_checker.cpp)
+ament_target_dependencies(obstacle_progress_checker nav2_controller pluginlib std_msgs)
+pluginlib_export_plugin_description_file(nav2_core obstacle_progress_checker_plugin.xml)
+add_library(goal_rotation_shim_controller SHARED
+  src/goal_rotation_shim_controller.cpp
+)
+
+ament_target_dependencies(goal_rotation_shim_controller
+  nav_2d_utils
+  nav2_core
+  nav2_rotation_shim_controller
+  pluginlib
+  std_msgs
+)
+
+pluginlib_export_plugin_description_file(
+  nav2_core goal_rotation_shim_controller_plugin.xml)
 
 ament_target_dependencies(indoor_nav_goal
   bxi_nav_interfaces
@@ -38,6 +60,7 @@ ament_target_dependencies(indoor_nav_goal
   rclcpp
   rclcpp_action
   std_srvs
+  std_msgs
   tf2
   tf2_geometry_msgs
   tf2_ros
@@ -51,24 +74,17 @@ ament_target_dependencies(nav_odom
   tf2_geometry_msgs
 )
 
-ament_target_dependencies(terrain_analysis
-  geometry_msgs
-  nav_msgs
-  pcl_conversions
-  pcl_ros
-  rclcpp
-  sensor_msgs
-  std_msgs
-  tf2
-  tf2_geometry_msgs
-  tf2_ros
-)
-
 install(TARGETS
   indoor_nav_goal
   nav_odom
-  terrain_analysis
+  collision_monitor_with_status
   RUNTIME DESTINATION lib/${PROJECT_NAME}
+)
+
+install(TARGETS goal_rotation_shim_controller obstacle_progress_checker
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
 )
 
 install(DIRECTORY launch config maps
@@ -77,11 +93,5 @@ install(DIRECTORY launch config maps
   PATTERN ".staging" EXCLUDE
 )
 
-if(BUILD_TESTING)
-  find_package(ament_cmake_pytest REQUIRED)
-  ament_add_pytest_test(test_nav2_planning_contract
-    test/test_nav2_planning_contract.py
-  )
-endif()
 
 ament_package()

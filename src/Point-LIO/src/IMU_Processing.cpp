@@ -22,6 +22,7 @@ ImuProcess::~ImuProcess() {}
 void ImuProcess::Reset()
 {
   RCLCPP_WARN(logger, "reset ImuProcess");
+  b_first_frame_ = true;
   mean_acc = V3D(0, 0, 0.0);
   mean_gyr = V3D(0, 0, 0);
   imu_need_init_ = true;
@@ -31,26 +32,70 @@ void ImuProcess::Reset()
   time_last_scan = 0.0;
 }
 
+bool ImuProcess::initialize_gravity(
+  const std::vector<double> & configured_gravity, Eigen::Matrix3d & rot)
+{
+  const double gravity_norm = gravity_.norm();
+  if (!gravity_.allFinite() || !std::isfinite(gravity_norm) || gravity_norm < 1e-6) {
+    RCLCPP_ERROR(logger, "Cannot initialize gravity: invalid mapping.gravity");
+    return false;
+  }
+
+  V3D body_gravity;
+  if (imu_en) {
+    const double acc_norm = mean_acc.norm();
+    if (!mean_acc.allFinite() || !std::isfinite(acc_norm) || acc_norm < 1e-6) {
+      RCLCPP_ERROR(logger, "Cannot initialize gravity: invalid IMU mean acceleration");
+      return false;
+    }
+    // A fixed mounting direction cannot account for the actual startup tilt.
+    // Accelerometers measure specific force, opposite to gravity at rest.
+    body_gravity = -mean_acc / acc_norm * gravity_norm;
+  } else {
+    if (configured_gravity.size() != 3) {
+      RCLCPP_ERROR(logger, "mapping.gravity_init must contain three values without IMU");
+      return false;
+    }
+    body_gravity << VEC_FROM_ARRAY(configured_gravity);
+    const double configured_norm = body_gravity.norm();
+    if (!body_gravity.allFinite() || !std::isfinite(configured_norm) ||
+      configured_norm < 1e-6)
+    {
+      RCLCPP_ERROR(logger, "Cannot initialize gravity: invalid mapping.gravity_init");
+      return false;
+    }
+  }
+
+  Set_init(body_gravity, rot);
+  const double degrees = 180.0 / PI_M;
+  RCLCPP_INFO(
+    logger,
+    "Gravity initialized: source=%s samples=%d mean_acc=[%.6f, %.6f, %.6f] "
+    "body_gravity=[%.6f, %.6f, %.6f] initial_rpy_deg=[%.3f, %.3f, %.3f]",
+    imu_en ? "imu_mean_acc" : "configured", imu_en ? init_iter_num - 1 : 0,
+    mean_acc.x(), mean_acc.y(), mean_acc.z(),
+    body_gravity.x(), body_gravity.y(), body_gravity.z(),
+    std::atan2(rot(2, 1), rot(2, 2)) * degrees,
+    std::atan2(-rot(2, 0), std::hypot(rot(0, 0), rot(1, 0))) * degrees,
+    std::atan2(rot(1, 0), rot(0, 0)) * degrees);
+  return true;
+}
+
 void ImuProcess::Set_init(Eigen::Vector3d & tmp_gravity, Eigen::Matrix3d & rot)
 {
   /** 1. initializing the gravity, gyro bias, acc and gyro covariance
    ** 2. normalize the acceleration measurenments to unit gravity **/
-  // V3D tmp_gravity = - mean_acc / mean_acc.norm() * G_m_s2; // state_gravity;
-  M3D hat_grav;
-  hat_grav << 0.0, gravity_(2), -gravity_(1), -gravity_(2), 0.0, gravity_(0), gravity_(1),
-    -gravity_(0), 0.0;
-  double align_norm = (hat_grav * tmp_gravity).norm() / gravity_.norm() / tmp_gravity.norm();
-  double align_cos = gravity_.transpose() * tmp_gravity;
-  align_cos = align_cos / gravity_.norm() / tmp_gravity.norm();
-  if (align_norm < 1e-6) {
-    if (align_cos > 1e-6) {
-      rot = Eye3d;
-    } else {
-      rot = -Eye3d;
-    }
-  } else {
-    V3D align_angle = hat_grav * tmp_gravity / (hat_grav * tmp_gravity).norm() * acos(align_cos);
-    rot = Exp(align_angle(0), align_angle(1), align_angle(2));
+  rot = Eigen::Quaterniond::FromTwoVectors(tmp_gravity, gravity_).normalized().toRotationMatrix();
+
+  // Accelerometers constrain roll/pitch but not yaw.  The upside-down MID360
+  // starts near the anti-parallel singularity, where tiny startup
+  // acceleration used to choose either 0 or 180 degrees of yaw.  Pin that
+  // unobservable gauge to zero while preserving the gravity alignment.
+  const Eigen::Vector3d world_gravity = gravity_.normalized();
+  if (std::abs(world_gravity.z()) > 1.0 - 1e-6) {
+    const double yaw = std::atan2(rot(1, 0), rot(0, 0));
+    rot =
+      Eigen::AngleAxisd(-yaw * world_gravity.z(), world_gravity).toRotationMatrix() * rot;
   }
 }
 

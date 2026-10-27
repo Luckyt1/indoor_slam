@@ -5,6 +5,7 @@ set -u
 SESSION="indoor_slam"
 WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAV_MAP="${NAV_MAP:-$WORKSPACE_DIR/src/bxi_nav/maps/maps.yaml}"
+RELOCALIZATION_MAP="${RELOCALIZATION_MAP:-}"
 RC_ENV_FILE="${BXI_RC_ENV_FILE:-/opt/bxi/bxi_rc_ros2/env.conf}"
 
 # 生产环境由 bxi_rc_ros2 提供唯一的 ROS/DDS 配置。备用 tmux 启动器
@@ -43,6 +44,16 @@ if [[ ! -f "$NAV_MAP" ]]; then
     exit 1
 fi
 
+if [[ -z "$RELOCALIZATION_MAP" ]]; then
+    echo "RELOCALIZATION_MAP is required (path to the PCD paired with NAV_MAP)" >&2
+    exit 1
+fi
+
+if [[ ! -f "$RELOCALIZATION_MAP" ]]; then
+    echo "Relocalization map not found: $RELOCALIZATION_MAP" >&2
+    exit 1
+fi
+
 # ------------------------------------------------------------------
 # 检查 tmux
 # ------------------------------------------------------------------
@@ -57,6 +68,7 @@ fi
 # 对路径进行 shell 转义，避免路径中存在空格
 printf -v WORKSPACE_SETUP_Q '%q' "$WORKSPACE_SETUP"
 printf -v NAV_MAP_Q '%q' "$NAV_MAP"
+printf -v RELOCALIZATION_MAP_Q '%q' "$RELOCALIZATION_MAP"
 
 COMMON_ENV=""
 for env_name in ROS_DOMAIN_ID RMW_IMPLEMENTATION ROS_LOCALHOST_ONLY CYCLONEDDS_URI; do
@@ -155,7 +167,7 @@ sleep 3
 
 tmux send-keys \
     -t "$SESSION:0.1" \
-    "$COMMON_ENV; ros2 launch small_gicp_relocalization small_gicp_relocalization_launch.py" \
+    "$COMMON_ENV; ros2 launch small_gicp_relocalization small_gicp_relocalization_launch.py prior_pcd_file:=$RELOCALIZATION_MAP_Q" \
     C-m
 
 sleep 2

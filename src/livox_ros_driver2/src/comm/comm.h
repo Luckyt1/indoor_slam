@@ -35,6 +35,8 @@
 #include <vector>
 #include <memory>
 #include <map>
+#include <atomic>
+#include <mutex>
 
 #include "lidar_imu_data_queue.h"
 
@@ -109,9 +111,6 @@ typedef enum {
 /** Device data source type */
 typedef enum {
   kSourceRawLidar = 0, /**< Data from raw lidar. */
-  kSourceRawHub = 1,   /**< Data from lidar hub. */
-  kSourceLvxFile,      /**< Data from parse lvx file. */
-  kSourceUndef,
 } LidarDataSourceType;
 
 typedef enum { kCoordinateCartesian = 0, kCoordinateSpherical } CoordinateType;
@@ -203,11 +202,12 @@ typedef struct {
 } RawPacket;
 
 typedef struct {
-  StoragePacket *storage_packet;
-  volatile uint32_t rd_idx;
-  volatile uint32_t wr_idx;
-  uint32_t mask;
-  uint32_t size; /**< must be power of 2. */
+  std::mutex mutex;
+  StoragePacket *storage_packet = nullptr;
+  uint32_t rd_idx = 0;
+  uint32_t wr_idx = 0;
+  uint32_t mask = 0;
+  uint32_t size = 0; /**< must be power of 2. */
 } LidarDataQueue;
 
 /*****************************/
@@ -277,8 +277,8 @@ typedef struct {
   //   uint8_t slot : 4; //slot for LivoxLidarType::kVehicleLidarType
   //   uint8_t handle : 4;  // handle for LivoxLidarType::kIndustryLidarType
   // };
-  uint8_t data_src;                  /**< From raw lidar or livox file. */
-  volatile LidarConnectState connect_state;
+  uint8_t data_src;                  /**< From live lidar. */
+  std::atomic<LidarConnectState> connect_state{kConnectStateOff};
   // DeviceInfo info;
 
   LidarDataQueue data;

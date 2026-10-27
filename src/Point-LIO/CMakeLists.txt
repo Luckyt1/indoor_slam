@@ -38,12 +38,15 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
+find_package(bxi_nav_interfaces REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(pcl_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(livox_ros_driver2 REQUIRED)
 find_package(Eigen3 REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs photo)
+find_package(Threads REQUIRED)
 
 # PCL
 find_package(PCL REQUIRED COMPONENTS common io filters registration)
@@ -68,6 +71,30 @@ add_executable(pointlio_mapping
 
 add_executable(merge_pcd_maps src/merge_pcd_maps.cpp)
 target_link_libraries(merge_pcd_maps ${PCL_LIBRARIES})
+
+# FreeDOM runs in a separate process: filtering and complete-map extraction
+# must not delay Point-LIO's odometry/TF loop.
+add_library(freedom_core STATIC
+  third_party/freedom/src/freedom.cpp
+  third_party/freedom/src/map.cpp
+  third_party/freedom/src/scanmap.cpp
+  third_party/freedom/src/mrmap.cpp
+  third_party/freedom/src/raycast.cpp
+  third_party/freedom/src/depth_image.cpp
+)
+target_include_directories(freedom_core SYSTEM PUBLIC
+  third_party/freedom/include ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(freedom_core PUBLIC
+  ${PCL_LIBRARIES} ${OpenCV_LIBS} Eigen3::Eigen Threads::Threads)
+
+add_library(freedom_processing STATIC third_party/freedom_adapter/src/freedom.cpp)
+target_include_directories(freedom_processing PUBLIC third_party/freedom_adapter/include)
+target_link_libraries(freedom_processing PUBLIC freedom_core)
+
+add_executable(freedom_mapping_node src/freedom_mapping_node.cpp)
+ament_target_dependencies(freedom_mapping_node
+  rclcpp sensor_msgs geometry_msgs std_srvs bxi_nav_interfaces tf2_ros pcl_conversions)
+target_link_libraries(freedom_mapping_node freedom_processing)
 
 # ROS2 依赖
 ament_target_dependencies(pointlio_mapping
@@ -95,6 +122,7 @@ target_link_libraries(pointlio_mapping ${ALL_LIBS})
 install(TARGETS
   pointlio_mapping
   merge_pcd_maps
+  freedom_mapping_node
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -107,6 +135,9 @@ install(
   DIRECTORY config launch rviz_cfg
   DESTINATION share/${PROJECT_NAME}
 )
+
+install(FILES third_party/freedom/LICENSE third_party/freedom/NOTICE.md
+  DESTINATION share/${PROJECT_NAME}/freedom)
 
 ament_export_dependencies(
   rclcpp
@@ -121,5 +152,6 @@ ament_export_dependencies(
   Eigen3
   PCL
 )
+
 
 ament_package()

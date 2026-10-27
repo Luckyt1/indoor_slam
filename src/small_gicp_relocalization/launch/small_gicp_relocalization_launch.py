@@ -56,21 +56,41 @@ def generate_launch_description():
                 "min_inlier_ratio": 0.35,
                 # 平均内点误差高于该值时，拒绝本次 GICP 更新。
                 "max_fitness_score": 2.0,
-                # map->odom 平移更新量超过该值时拒绝更新，单位：米。
-                "max_translation_update": 1.0,
-                # map->odom 旋转更新量超过该值时拒绝更新，单位：度。
-                "max_rotation_update_deg": 20.0,
+                # 完整三维 map->odom 单次平移修正的模长上限。0.35 m 可接纳正常
+                # 步态/初始收敛修正，同时仍拒绝明显的错误匹配跳变。
+                "max_translation_update": 0.35,
+                # map->odom 完整三维旋转更新角超过该值时拒绝更新，单位：度。
+                "max_rotation_update_deg": 5.0,
                 # /initialpose 朝向假设数 (含给定朝向本身, 均匀铺满一圈):
                 # App 端只点准位置、朝向给错时也能由粗配准内点率选出正确
                 # 朝向。<=1 关闭搜索。一次性突发, 2 线程下约 1s。
                 "initial_pose_yaw_hypotheses": 8,
                 # 每个朝向假设的粗配准迭代上限 (只挑种子, 精配准由 2Hz 周期完成)。
                 "initial_pose_search_iterations": 8,
-                # 退化检测 (长走廊): Hessian 平移块 λmin/λmax 低于该值时,
-                # 抑制弱方向的平移更新分量, 交给里程计。<=0 关闭。
+                # 三维退化检测 (长走廊等): Hessian 平移块 λ/λmax 低于该值时,
+                # 抑制对应弱方向的增量，保留已有三维校正。<=0 关闭。
                 "degeneracy_min_eigen_ratio": 0.05,
-                # 为 true 时，收到 /initialpose 后才接受 GICP 校正更新。
+                # 普通 GICP 仍需人工初值；SC 验证通过后也可提供初值。
                 "require_initial_pose": True,
+                # 自动读取 prior_pcd_file + '.scdb'。缺失/损坏时等待人工初值，
+                # 不从地图原点盲目启动。建库与查询共用完整去畸变 body 点云。
+                "scan_context_enabled": True,
+                "scan_context_input_topic": "cloud_registered_body",
+                "scan_context_query_interval": 1.0,
+                "scan_context_max_candidates": 5,
+                # 实测静止扫描的正确候选距离为 0.223~0.237；0.20 会在精配准前
+                # 将其全部过滤。候选阈值放到 0.30，仍由下方 GICP 门槛和两次确认验收。
+                "scan_context_max_distance": 0.3,
+                "scan_context_min_overlap": 0.35,
+                # 自动全局定位使用更严格质量门槛，并至少两次不同扫描确认。
+                # fitness 是平均 GICP 误差，不是米或点云重叠率。
+                "scan_context_min_inlier_ratio": 0.55,
+                "scan_context_max_fitness_score": 1.0,
+                # 只有地面/长墙时不自动初始化到一个不可观测的位置。
+                "scan_context_min_translation_eigen_ratio": 0.01,
+                "scan_context_confirmation_count": 2,
+                "scan_context_confirmation_translation": 0.5,
+                "scan_context_confirmation_rotation_deg": 10.0,
                 # current_scan/aligned_scan 仅供 RViz 调试，生产环境关闭以避免
                 # 每帧重复序列化点云和占用 DDS 带宽。
                 "publish_debug_clouds": False,
@@ -81,6 +101,10 @@ def generate_launch_description():
                 # 可能落后 0.2~0.35s，若沿用扫描时间戳，Nav2 Rotation Shim
                 # 查询当前 TF 会持续 future extrapolation，背向目标无法起转。
                 "transform_publish_tolerance": 0.5,
+                # 首次通过质量门槛的重定位精校正立即生效；后续连续跟踪修正
+                # 由 20Hz TF 每次最多推进 2.5cm / 0.5deg，避免导航时 TF 突跳。
+                "max_translation_correction_step": 0.025,
+                "max_rotation_correction_step_deg": 0.5,
                 # 本节点发布校正 TF 的父坐标系。
                 "map_frame": "map",
                 # 本节点发布校正 TF 的子坐标系。

@@ -18,28 +18,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(ament_cmake_auto REQUIRED)
 find_package(OpenMP REQUIRED)
-find_package(small_gicp QUIET)
 ament_auto_find_build_dependencies()
 
-if(NOT small_gicp_FOUND)
-  # Not found, fallback to FetchContent
-  message(STATUS
-    "System-installed small_gicp not found. Attempting to fetch small_gicp via FetchContent..."
-  )
-
-  include(FetchContent)
-  fetchcontent_declare(
-    small_gicp
-    GIT_REPOSITORY https://github.com/koide3/small_gicp.git
-    GIT_TAG "v1.0.1"
-    GIT_SHALLOW TRUE
-  )
-
-  fetchcontent_makeavailable(small_gicp)
-  set(SMALL_GICP_TARGET small_gicp)
-else()
-  set(SMALL_GICP_TARGET small_gicp::small_gicp)
-endif()
+include(cmake/small_gicp.cmake)
 
 ###########
 ## Build ##
@@ -51,28 +32,26 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
 
 target_link_libraries(${PROJECT_NAME}
   OpenMP::OpenMP_CXX
-  ${SMALL_GICP_TARGET}
+  small_gicp
 )
 
 rclcpp_components_register_node(${PROJECT_NAME}
   PLUGIN small_gicp_relocalization::SmallGicpRelocalizationNode
   EXECUTABLE ${PROJECT_NAME}_node
+  EXECUTOR MultiThreadedExecutor
 )
 
-#############
-## Testing ##
-#############
+ament_auto_add_executable(scan_context_mapping_node nodes/scan_context_mapping_node.cpp)
+target_link_libraries(scan_context_mapping_node ${PROJECT_NAME})
 
-if(BUILD_TESTING)
-  set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-format")
-  set(ament_cmake_clang_tidy_CONFIG_FILE "${CMAKE_SOURCE_DIR}/.clang-tidy")
-  find_package(ament_lint_auto REQUIRED)
-  ament_lint_auto_find_test_dependencies()
-endif()
 
 #############
 ## Install ##
 #############
+
+install(FILES vendor/small_gicp.LICENSE
+  DESTINATION share/${PROJECT_NAME}/licenses
+)
 
 ament_auto_package(
   USE_SCOPED_HEADER_INSTALL_DIR

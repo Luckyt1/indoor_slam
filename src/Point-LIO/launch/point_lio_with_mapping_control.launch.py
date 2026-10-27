@@ -1,9 +1,6 @@
 import os
 
-from ament_index_python.packages import (
-    get_package_prefix,
-    get_package_share_directory,
-)
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
@@ -37,9 +34,6 @@ def generate_launch_description():
     mapping_size_y = LaunchConfiguration("mapping_size_y")
     mapping_origin_x = LaunchConfiguration("mapping_origin_x")
     mapping_origin_y = LaunchConfiguration("mapping_origin_y")
-    mapping_dynamic_clear_min_observations = LaunchConfiguration(
-        "mapping_dynamic_clear_min_observations"
-    )
     mapping_grid_expansion_padding = LaunchConfiguration(
         "mapping_grid_expansion_padding"
     )
@@ -51,11 +45,8 @@ def generate_launch_description():
     )
     mapping_status_period = LaunchConfiguration("mapping_status_period")
     mapping_map_period = LaunchConfiguration("mapping_map_period")
-    pcd2pgm_executable = LaunchConfiguration("pcd2pgm_executable")
-    pcd2pgm_config = LaunchConfiguration("pcd2pgm_config")
     mapping_pcd_input_path = LaunchConfiguration("mapping_pcd_input_path")
     map_store_root = LaunchConfiguration("map_store_root")
-    pcd_merge_executable = LaunchConfiguration("pcd_merge_executable")
 
     point_lio_dir = get_package_share_directory("point_lio")
 
@@ -80,7 +71,7 @@ def generate_launch_description():
     declare_mapping_cloud_topic = DeclareLaunchArgument(
         "mapping_cloud_topic",
         default_value="/cloud_registered",
-        description="Point cloud topic accumulated by the mapping control node",
+        description="Point-LIO observations used by FreeDOM and the live scan",
     )
     declare_mapping_odometry_topic = DeclareLaunchArgument(
         "mapping_odometry_topic",
@@ -119,28 +110,23 @@ def generate_launch_description():
     )
     declare_mapping_size_x = DeclareLaunchArgument(
         "mapping_size_x",
-        default_value="60.0",
+        default_value="100.0",
         description="Saved occupancy map width in meters",
     )
     declare_mapping_size_y = DeclareLaunchArgument(
         "mapping_size_y",
-        default_value="60.0",
+        default_value="100.0",
         description="Saved occupancy map height in meters",
     )
     declare_mapping_origin_x = DeclareLaunchArgument(
         "mapping_origin_x",
-        default_value="-30.0",
+        default_value="-50.0",
         description="Saved occupancy map origin x in meters",
     )
     declare_mapping_origin_y = DeclareLaunchArgument(
         "mapping_origin_y",
-        default_value="-30.0",
+        default_value="-50.0",
         description="Saved occupancy map origin y in meters",
-    )
-    declare_mapping_dynamic_clear_min_observations = DeclareLaunchArgument(
-        "mapping_dynamic_clear_min_observations",
-        default_value="10",
-        description="Consecutive free cloud frames required to clear a stale obstacle",
     )
     declare_mapping_grid_expansion_padding = DeclareLaunchArgument(
         "mapping_grid_expansion_padding",
@@ -167,34 +153,16 @@ def generate_launch_description():
         default_value="0.5",
         description="Seconds between live /map preview publications",
     )
-    declare_pcd2pgm_executable = DeclareLaunchArgument(
-        "pcd2pgm_executable",
-        default_value=os.path.join(indoor_root, "pcd2pgm_headless"),
-        description="Executable used to convert Point-LIO PCD into Nav2 map files",
-    )
-    declare_pcd2pgm_config = DeclareLaunchArgument(
-        "pcd2pgm_config",
-        default_value=os.path.join(indoor_root, "scans_nav2_map.cfg"),
-        description="pcd2pgm_headless config file",
-    )
     declare_mapping_pcd_input_path = DeclareLaunchArgument(
         "mapping_pcd_input_path",
         default_value=os.path.join(point_lio_source_dir, "PCD", "scans.pcd"),
-        description="Point-LIO PCD file converted when /mapping/save is called",
+        description="Filtered FreeDOM PCD snapshot written when /mapping/save is called",
     )
     declare_map_store_root = DeclareLaunchArgument(
         "map_store_root",
         default_value="/var/lib/bxi/maps",
         description="Robot-side versioned map bundle root",
     )
-    declare_pcd_merge_executable = DeclareLaunchArgument(
-        "pcd_merge_executable",
-        default_value=os.path.join(
-            get_package_prefix("point_lio"), "lib", "point_lio", "merge_pcd_maps"
-        ),
-        description="Executable that merges a parent PCD with an aligned increment",
-    )
-
     start_point_lio_node = Node(
         package="point_lio",
         executable="pointlio_mapping",
@@ -232,6 +200,20 @@ def generate_launch_description():
         ],
     )
 
+    start_freedom_node = Node(
+        condition=IfCondition(mapping_control),
+        package="point_lio",
+        executable="freedom_mapping_node",
+        namespace=namespace,
+        name="freedom_mapping",
+        parameters=[
+            PathJoinSubstitution([point_lio_dir, "config", "freedom_mapping.yaml"]),
+            {"input_topic": mapping_cloud_topic, "output_path": mapping_pcd_input_path},
+        ],
+        remappings=remappings,
+        output="screen",
+    )
+
     start_mapping_control_node = Node(
         condition=IfCondition(mapping_control),
         package="point_lio",
@@ -240,8 +222,10 @@ def generate_launch_description():
         name="mapping_control_node",
         output="screen",
         arguments=[
-            "--cloud-topic",
-            mapping_cloud_topic,
+            "--freedom-node",
+            "freedom_mapping",
+            "--scan-context-node",
+            "scan_context_mapping",
             "--odometry-topic",
             mapping_odometry_topic,
             "--robot-frame",
@@ -258,8 +242,6 @@ def generate_launch_description():
             mapping_origin_x,
             "--origin-y",
             mapping_origin_y,
-            "--dynamic-clear-min-observations",
-            mapping_dynamic_clear_min_observations,
             "--grid-expansion-padding",
             mapping_grid_expansion_padding,
             "--max-grid-expansion-per-frame",
@@ -270,21 +252,26 @@ def generate_launch_description():
             mapping_status_period,
             "--map-period",
             mapping_map_period,
-            "--pcd2pgm-executable",
-            pcd2pgm_executable,
-            "--pcd2pgm-config",
-            pcd2pgm_config,
             "--pcd-input-path",
             mapping_pcd_input_path,
             "--map-store-root",
             map_store_root,
-            "--pcd-merge-executable",
-            pcd_merge_executable,
         ],
     )
 
+    start_scan_context_node = Node(
+        condition=IfCondition(mapping_control),
+        package="small_gicp_relocalization",
+        executable="scan_context_mapping_node",
+        namespace=namespace,
+        name="scan_context_mapping",
+        parameters=[{"output_path": mapping_pcd_input_path, "odom_frame": "odom"}],
+        remappings=remappings,
+        output="screen",
+    )
+
     # The live occupancy grid is deliberately capped at 2 Hz because it is a
-    # full 600x600 frame.  Fluid motion in the App comes from this much lighter
+    # full-grid frame.  Fluid motion in the App comes from this much lighter
     # scan stream, so mapping must not depend on a stale navigation process to
     # provide /scan.
     start_mapping_scan_node = Node(
@@ -345,21 +332,19 @@ def generate_launch_description():
             declare_mapping_size_y,
             declare_mapping_origin_x,
             declare_mapping_origin_y,
-            declare_mapping_dynamic_clear_min_observations,
             declare_mapping_grid_expansion_padding,
             declare_mapping_max_grid_expansion_per_frame,
             declare_mapping_max_live_grid_cells,
             declare_mapping_status_period,
             declare_mapping_map_period,
-            declare_pcd2pgm_executable,
-            declare_pcd2pgm_config,
             declare_mapping_pcd_input_path,
             declare_map_store_root,
-            declare_pcd_merge_executable,
             start_point_lio_node,
             body_raw_to_base_link,
             start_mapping_scan_node,
+            start_freedom_node,
             start_mapping_control_node,
+            start_scan_context_node,
             start_rviz_node,
         ]
     )

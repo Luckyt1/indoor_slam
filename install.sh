@@ -3,6 +3,39 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${BXI_SLAM_INSTALL_DIR:-/opt/bxi/bxi_rc_slam/install}"
+SMALL_GICP_VENDOR_DIR="$ROOT_DIR/src/small_gicp_relocalization/vendor"
+SMALL_GICP_VENDOR_ARCHIVE="$SMALL_GICP_VENDOR_DIR/small_gicp-v1.0.1.tar.gz"
+SMALL_GICP_VENDOR_SHA256="$SMALL_GICP_VENDOR_ARCHIVE.sha256"
+
+cmake_args=(
+    -DCMAKE_BUILD_TYPE=Release
+    -DBUILD_TESTING=OFF
+)
+
+preflight_small_gicp() {
+    if [[ -n "${SMALL_GICP_SOURCE_DIR:-}" ]]; then
+        if [[ ! -f "$SMALL_GICP_SOURCE_DIR/CMakeLists.txt" ]]; then
+            echo "invalid SMALL_GICP_SOURCE_DIR: $SMALL_GICP_SOURCE_DIR" >&2
+            exit 1
+        fi
+        cmake_args+=("-DFETCHCONTENT_SOURCE_DIR_SMALL_GICP=$SMALL_GICP_SOURCE_DIR")
+        return
+    fi
+
+    if [[ ! -f "$SMALL_GICP_VENDOR_ARCHIVE" ]]; then
+        echo "missing bundled small_gicp archive: $SMALL_GICP_VENDOR_ARCHIVE" >&2
+        exit 1
+    fi
+    if [[ ! -f "$SMALL_GICP_VENDOR_SHA256" ]]; then
+        echo "missing bundled small_gicp checksum: $SMALL_GICP_VENDOR_SHA256" >&2
+        exit 1
+    fi
+
+    (
+        cd "$SMALL_GICP_VENDOR_DIR"
+        sha256sum --check "$(basename "$SMALL_GICP_VENDOR_SHA256")"
+    )
+}
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "install.sh must run as root" >&2
@@ -38,34 +71,9 @@ while IFS='=' read -r key operation; do
     esac
 done < "$ROOT_DIR/scans_nav2_map.cfg"
 
-# livox_ros_driver2 keeps ROS 1/2 manifests and launch trees side by side.
-# Materialize the ROS 2 names expected by colcon so a source tarball can be
-# installed directly without running the driver's interactive build helper.
-cp -f src/livox_ros_driver2/package_ROS2.xml \
-    src/livox_ros_driver2/package.xml
-rm -rf src/livox_ros_driver2/launch
-cp -a src/livox_ros_driver2/launch_ROS2 \
-      src/livox_ros_driver2/launch
+preflight_small_gicp
 
 rm -rf build log "$INSTALL_DIR"
-
-cmake_args=(
-    -DCMAKE_BUILD_TYPE=Release
-    -DBUILD_TESTING=OFF
-    -DROS_EDITION=ROS2
-    -DHUMBLE_ROS=humble
-)
-
-# Robots may be deployed on an isolated LAN. Allow the installer to reuse a
-# verified small_gicp source cache instead of making the build depend on
-# GitHub availability. FetchContent still handles online developer builds.
-if [[ -n "${SMALL_GICP_SOURCE_DIR:-}" ]]; then
-    if [[ ! -f "$SMALL_GICP_SOURCE_DIR/CMakeLists.txt" ]]; then
-        echo "invalid SMALL_GICP_SOURCE_DIR: $SMALL_GICP_SOURCE_DIR" >&2
-        exit 1
-    fi
-    cmake_args+=("-DFETCHCONTENT_SOURCE_DIR_SMALL_GICP=$SMALL_GICP_SOURCE_DIR")
-fi
 
 colcon build \
     --merge-install \

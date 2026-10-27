@@ -13,13 +13,17 @@
 // limitations under the License.
 
 #include "small_gicp_relocalization/small_gicp_relocalization.hpp"
+#include "small_gicp_relocalization/transform_smoothing.hpp"
+#include "small_gicp_relocalization/yaw_hypotheses.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include <Eigen/Eigenvalues>
 
@@ -35,23 +39,28 @@ namespace small_gicp_relocalization
 namespace
 {
 
-Eigen::Isometry3d makePlanarTransform(double x, double y, double yaw)
+bool validPointCloudLayout(const sensor_msgs::msg::PointCloud2 & cloud)
 {
-  Eigen::Isometry3d transform = Eigen::Isometry3d::Identity();
-  transform.translation() << x, y, 0.0;
-  transform.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-  return transform;
-}
-
-double planarYaw(const Eigen::Matrix3d & rotation)
-{
-  return std::atan2(rotation(1, 0), rotation(0, 0));
-}
-
-Eigen::Isometry3d projectToPlanar(const Eigen::Isometry3d & transform)
-{
-  return makePlanarTransform(
-    transform.translation().x(), transform.translation().y(), planarYaw(transform.rotation()));
+  if (cloud.width == 0 || cloud.height == 0 || cloud.point_step < 3 * sizeof(float) ||
+    cloud.is_bigendian || cloud.header.stamp.sec < 0 || cloud.header.stamp.nanosec >= 1000000000U ||
+    static_cast<std::uint64_t>(cloud.width) * cloud.point_step > cloud.row_step ||
+    static_cast<std::uint64_t>(cloud.height) * cloud.row_step > cloud.data.size())
+  {
+    return false;
+  }
+  for (const auto * name : {"x", "y", "z"}) {
+    const auto field = std::find_if(
+      cloud.fields.begin(), cloud.fields.end(), [name](const auto & item) {
+        return item.name == name;
+      });
+    if (field == cloud.fields.end() || field->count != 1 ||
+      field->datatype != sensor_msgs::msg::PointField::FLOAT32 ||
+      field->offset > cloud.point_step - sizeof(float))
+    {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -67,7 +76,9 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   last_translation_update_(0.0),
   last_rotation_update_deg_(0.0),
   result_t_(Eigen::Isometry3d::Identity()),
-  previous_result_t_(Eigen::Isometry3d::Identity())
+  previous_result_t_(Eigen::Isometry3d::Identity()),
+  target_transform_(Eigen::Isometry3d::Identity()),
+  published_transform_(Eigen::Isometry3d::Identity())
 {
   this->declare_parameter("num_threads", 4);
   this->declare_parameter("num_neighbors", 20);
@@ -77,8 +88,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("max_dist_sq", 1.0);
   this->declare_parameter("min_inlier_ratio", 0.35);
   this->declare_parameter("max_fitness_score", 2.0);
-  this->declare_parameter("max_translation_update", 1.0);
-  this->declare_parameter("max_rotation_update_deg", 20.0);
+  this->declare_parameter("max_translation_update", 0.35);
+  this->declare_parameter("max_rotation_update_deg", 5.0);
   this->declare_parameter("initial_pose_yaw_hypotheses", 8);
   this->declare_parameter("initial_pose_search_iterations", 8);
   this->declare_parameter("degeneracy_min_eigen_ratio", 0.05);
@@ -86,6 +97,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("publish_debug_clouds", false);
   this->declare_parameter("localized_timeout", 10.0);
   this->declare_parameter("transform_publish_tolerance", 0.5);
+  this->declare_parameter("max_translation_correction_step", 0.025);
+  this->declare_parameter("max_rotation_correction_step_deg", 0.5);
   this->declare_parameter("map_frame", "map");
   this->declare_parameter("odom_frame", "odom");
   this->declare_parameter("base_frame", "");
@@ -94,6 +107,18 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->declare_parameter("prior_pcd_file", "");
   this->declare_parameter("init_pose", std::vector<double>{});
   this->declare_parameter("input_cloud_topic", "registered_scan");
+  this->declare_parameter("scan_context_enabled", true);
+  this->declare_parameter("scan_context_input_topic", "cloud_registered_body");
+  this->declare_parameter("scan_context_query_interval", 1.0);
+  this->declare_parameter("scan_context_max_candidates", 5);
+  this->declare_parameter("scan_context_max_distance", 0.2);
+  this->declare_parameter("scan_context_min_overlap", 0.35);
+  this->declare_parameter("scan_context_min_inlier_ratio", 0.55);
+  this->declare_parameter("scan_context_max_fitness_score", 1.0);
+  this->declare_parameter("scan_context_min_translation_eigen_ratio", 0.01);
+  this->declare_parameter("scan_context_confirmation_count", 2);
+  this->declare_parameter("scan_context_confirmation_translation", 0.5);
+  this->declare_parameter("scan_context_confirmation_rotation_deg", 10.0);
 
   this->get_parameter("num_threads", num_threads_);
   this->get_parameter("num_neighbors", num_neighbors_);
@@ -112,6 +137,8 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("publish_debug_clouds", publish_debug_clouds_);
   this->get_parameter("localized_timeout", localized_timeout_);
   this->get_parameter("transform_publish_tolerance", transform_publish_tolerance_);
+  this->get_parameter("max_translation_correction_step", max_translation_correction_step_);
+  this->get_parameter("max_rotation_correction_step_deg", max_rotation_correction_step_);
   this->get_parameter("map_frame", map_frame_);
   this->get_parameter("odom_frame", odom_frame_);
   this->get_parameter("base_frame", base_frame_);
@@ -120,6 +147,21 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
   this->get_parameter("prior_pcd_file", prior_pcd_file_);
   this->get_parameter("init_pose", init_pose_);
   this->get_parameter("input_cloud_topic", input_cloud_topic_);
+  this->get_parameter("scan_context_enabled", scan_context_enabled_);
+  this->get_parameter("scan_context_input_topic", scan_context_input_topic_);
+  this->get_parameter("scan_context_query_interval", scan_context_query_interval_);
+  this->get_parameter("scan_context_max_candidates", scan_context_max_candidates_);
+  this->get_parameter("scan_context_max_distance", scan_context_max_distance_);
+  this->get_parameter("scan_context_min_overlap", scan_context_min_overlap_);
+  this->get_parameter("scan_context_min_inlier_ratio", scan_context_min_inlier_ratio_);
+  this->get_parameter("scan_context_max_fitness_score", scan_context_max_fitness_score_);
+  this->get_parameter(
+    "scan_context_min_translation_eigen_ratio", scan_context_min_translation_eigen_ratio_);
+  this->get_parameter("scan_context_confirmation_count", scan_context_confirmation_count_);
+  this->get_parameter(
+    "scan_context_confirmation_translation", scan_context_confirmation_translation_);
+  this->get_parameter(
+    "scan_context_confirmation_rotation_deg", scan_context_confirmation_rotation_);
 
   if (num_threads_ <= 0 || num_neighbors_ < 3 || min_source_points_ <= 0) {
     throw std::invalid_argument("GICP thread, neighbor and point limits must be positive");
@@ -134,9 +176,41 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     transform_publish_tolerance_ > 2.0) {
     throw std::invalid_argument("transform_publish_tolerance must be finite and in [0, 2]");
   }
+  if (
+    !std::isfinite(max_translation_correction_step_) || max_translation_correction_step_ <= 0.0 ||
+    !std::isfinite(max_rotation_correction_step_) || max_rotation_correction_step_ <= 0.0 ||
+    max_rotation_correction_step_ > 180.0) {
+    throw std::invalid_argument("map-to-odom correction steps must be finite and positive");
+  }
+  if (
+    !std::isfinite(scan_context_query_interval_) || scan_context_query_interval_ < 0.1 ||
+    scan_context_max_candidates_ < 1 || scan_context_max_candidates_ > 50 ||
+    !std::isfinite(scan_context_max_distance_) || scan_context_max_distance_ <= 0.0 ||
+    scan_context_max_distance_ > 1.0 ||
+    !std::isfinite(scan_context_min_overlap_) || scan_context_min_overlap_ <= 0.0 ||
+    scan_context_min_overlap_ > 1.0 ||
+    !std::isfinite(scan_context_min_inlier_ratio_) || scan_context_min_inlier_ratio_ <= 0.0 ||
+    scan_context_min_inlier_ratio_ > 1.0 ||
+    !std::isfinite(scan_context_max_fitness_score_) || scan_context_max_fitness_score_ <= 0.0 ||
+    !std::isfinite(scan_context_min_translation_eigen_ratio_) ||
+    scan_context_min_translation_eigen_ratio_ <= 0.0 ||
+    scan_context_min_translation_eigen_ratio_ > 1.0 ||
+    scan_context_confirmation_count_ < 2 || scan_context_confirmation_count_ > 10 ||
+    !std::isfinite(scan_context_confirmation_translation_) ||
+    scan_context_confirmation_translation_ <= 0.0 ||
+    !std::isfinite(scan_context_confirmation_rotation_) ||
+    scan_context_confirmation_rotation_ <= 0.0 || scan_context_confirmation_rotation_ > 180.0 ||
+    (scan_context_enabled_ && scan_context_input_topic_.empty()))
+  {
+    throw std::invalid_argument("invalid Scan Context search or confirmation limits");
+  }
 
   max_rotation_update_ = max_rotation_update_ * std::acos(-1.0) / 180.0;
+  max_rotation_correction_step_ =
+    max_rotation_correction_step_ * std::acos(-1.0) / 180.0;
+  scan_context_confirmation_rotation_ *= std::acos(-1.0) / 180.0;
 
+  scan_ = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
   accumulated_cloud_ = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
   register_ = std::make_shared<
     small_gicp::Registration<small_gicp::GICPFactor, small_gicp::ParallelReductionOMP>>();
@@ -156,7 +230,7 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
 
   // 定位健康度信号: true=需要重定位。App 网关 (bxi_rc_ros2) 订阅后转发成
   // WS `nav.reloc_required`, App 以此为权威判定 (代替"收到 pose 流就算已定位")。
-  // "已定位"标准 = 收到过 /initialpose 且最近 localized_timeout 秒内至少一次
+  // "已定位"标准 = 人工或 SC 已提供有效初值，且最近 localized_timeout 秒内至少一次
   // "被接受的 GICP 更新" (converged + 内点率/fitness/步长全部过门槛)。
   // transient_local 让晚起的网关立即拿到当前值; 定时器 1Hz 周期重发, 保证
   // 中途重连的 WS 客户端也能在 1 秒内收敛。
@@ -178,8 +252,12 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
       Eigen::AngleAxisd(init_pose_[4], Eigen::Vector3d::UnitY()) *
       Eigen::AngleAxisd(init_pose_[3], Eigen::Vector3d::UnitX()).toRotationMatrix();
     initial_pose_received_ = true;
+    last_manual_seed_time_ = this->now();
   }
   previous_result_t_ = result_t_;
+  if (initial_pose_received_) {
+    setTransformTarget(result_t_, true);
+  }
 
   // slam_manager 的 navigation→navigation 热换图入口 (见 onLoadMapService)。
   load_map_srv_ = this->create_service<nav2_msgs::srv::LoadMap>(
@@ -192,6 +270,12 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     input_cloud_topic_, rclcpp::SensorDataQoS().keep_last(2),
     std::bind(&SmallGicpRelocalizationNode::registeredPcdCallback, this, std::placeholders::_1));
 
+  if (scan_context_enabled_) {
+    scan_context_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+      scan_context_input_topic_, rclcpp::SensorDataQoS().keep_last(2),
+      std::bind(&SmallGicpRelocalizationNode::scanContextPcdCallback, this, std::placeholders::_1));
+  }
+
   initial_pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
     "initialpose", 10,
     std::bind(&SmallGicpRelocalizationNode::initialPoseCallback, this, std::placeholders::_1));
@@ -200,9 +284,12 @@ SmallGicpRelocalizationNode::SmallGicpRelocalizationNode(const rclcpp::NodeOptio
     std::chrono::milliseconds(500),  // 2 Hz
     std::bind(&SmallGicpRelocalizationNode::performRegistration, this));
 
+  transform_callback_group_ = this->create_callback_group(
+    rclcpp::CallbackGroupType::MutuallyExclusive);
   transform_timer_ = this->create_wall_timer(
     std::chrono::milliseconds(50),  // 20 Hz
-    std::bind(&SmallGicpRelocalizationNode::publishTransform, this));
+    std::bind(&SmallGicpRelocalizationNode::publishTransform, this),
+    transform_callback_group_);
 
   reloc_state_timer_ = this->create_wall_timer(
     std::chrono::milliseconds(1000),
@@ -291,7 +378,7 @@ void SmallGicpRelocalizationNode::loadPriorMap(const std::string & file_name)
   // Downsample points and convert them into pcl::PointCloud<pcl::PointCovariance>
   auto target = small_gicp::voxelgrid_sampling_omp<
     pcl::PointCloud<pcl::PointXYZ>, pcl::PointCloud<pcl::PointCovariance>>(
-    *raw_map, global_leaf_size_);
+    *raw_map, global_leaf_size_, num_threads_);
 
   const auto minimum_target_points = static_cast<size_t>(
     std::max(min_source_points_, num_neighbors_ + 1));
@@ -310,6 +397,26 @@ void SmallGicpRelocalizationNode::loadPriorMap(const std::string & file_name)
     target, small_gicp::KdTreeBuilderOMP(num_threads_));
   small_gicp::estimate_covariances_omp(*target, *target_tree, num_neighbors_, num_threads_);
 
+  std::optional<scan_context::Database> scan_context_database;
+  if (scan_context_enabled_) {
+    try {
+      scan_context_database = scan_context::loadDatabase(
+        scan_context::databasePath(file_name), file_name);
+      if (scan_context_database->keyframes.empty()) {
+        throw std::runtime_error("Scan Context database contains no keyframes");
+      }
+      RCLCPP_INFO(
+        this->get_logger(), "Loaded %zu Scan Context keyframes for %s",
+        scan_context_database->keyframes.size(), file_name.c_str());
+    } catch (const std::exception & error) {
+      scan_context_database.reset();
+      RCLCPP_WARN(
+        this->get_logger(),
+        "Scan Context unavailable for %s: %s. Waiting for a manual initial pose.",
+        file_name.c_str(), error.what());
+    }
+  }
+
   // 全部构建成功后才换入成员: 热换图中途失败时旧地图保持完好可用。
   // 全分辨率先验地图此后不再使用 (target 已采样, 展示消息已缓存到
   // global_map_msg_), raw_map 出栈即释放, 避免整张公司级地图常驻内存。
@@ -319,10 +426,28 @@ void SmallGicpRelocalizationNode::loadPriorMap(const std::string & file_name)
   target_ = std::move(target);
   target_tree_ = std::move(target_tree);
   prior_pcd_file_ = file_name;
+  scan_context_database_ = std::move(scan_context_database);
+  scan_context_window_.clear();
+  clearScanContextConfirmation();
+  last_scan_context_attempt_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  last_scan_context_query_stamp_ = 0;
+  last_manual_seed_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  scan_->clear();
+  accumulated_cloud_->clear();
+  source_.reset();
+  last_source_.reset();
+  last_source_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  last_scan_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
 
   // 新地图上旧的 map->odom 毫无意义。与进程重启后的语义保持一致: 回到
-  // identity、等待新的 /initialpose, 定位健康度立即翻回"需要重定位"。
+  // 等待 SC 验证或新的 /initialpose，定位健康度立即翻回"需要重定位"。
+  // 尚无初值时不广播一个虚假的 map 原点。
   result_t_ = previous_result_t_ = Eigen::Isometry3d::Identity();
+  {
+    std::lock_guard<std::mutex> lock(transform_mutex_);
+    target_transform_ = published_transform_ = Eigen::Isometry3d::Identity();
+    has_transform_ = false;
+  }
   initial_pose_received_ = false;
   last_accepted_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
 
@@ -335,9 +460,9 @@ void SmallGicpRelocalizationNode::onLoadMapService(
   std::shared_ptr<nav2_msgs::srv::LoadMap::Response> response)
 {
   // slam_manager 在 navigation→navigation 换图时调用: 进程不重启、雷达不断
-  // 流, 原地换先验地图。与配准/TF 定时器共享单线程 executor, 处理期间它们
-  // 天然不会并发访问 target_; 加载耗时约等于一次冷启动的地图准备 (数秒级),
-  // 期间 map->odom TF 短暂停发 —— 换图后本来就要求重新 /initialpose。
+  // 流, 原地换先验地图。地图加载与配准仍在默认回调组串行执行；独立 TF 回调组
+  // 在加载期间继续广播旧地图变换，服务成功后再原子回到 identity 并等待
+  // /initialpose。
   try {
     loadPriorMap(request->map_url);
     response->result = nav2_msgs::srv::LoadMap::Response::RESULT_SUCCESS;
@@ -364,24 +489,282 @@ void SmallGicpRelocalizationNode::publishGlobalMap()
 void SmallGicpRelocalizationNode::registeredPcdCallback(
   const sensor_msgs::msg::PointCloud2::SharedPtr msg)
 {
+  if (msg->header.frame_id != odom_frame_) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Ignoring registered cloud in frame '%s'; expected '%s'.",
+      msg->header.frame_id.c_str(), odom_frame_.c_str());
+    return;
+  }
+  if (!validPointCloudLayout(*msg)) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Ignoring registered cloud with an invalid XYZ point layout.");
+    return;
+  }
+  pcl::fromROSMsg(*msg, *scan_);
+  scan_->erase(
+    std::remove_if(scan_->begin(), scan_->end(), [](const auto & point) {
+      return !std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z);
+    }), scan_->end());
+  if (scan_->empty()) {
+    return;
+  }
+  scan_->is_dense = true;
+  if (accumulated_cloud_->empty()) {
+    accumulated_cloud_->swap(*scan_);
+  } else {
+    *accumulated_cloud_ += *scan_;
+  }
   last_scan_time_ = msg->header.stamp;
   current_scan_frame_id_ = msg->header.frame_id;
-
-  pcl::PointCloud<pcl::PointXYZ>::Ptr scan(new pcl::PointCloud<pcl::PointXYZ>());
-
-  pcl::fromROSMsg(*msg, *scan);
 
   if (publish_debug_clouds_) {
     current_scan_pub_->publish(*msg);
   }
+}
 
-  *accumulated_cloud_ += *scan;
+void SmallGicpRelocalizationNode::scanContextPcdCallback(
+  const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+{
+  if (!scan_context_database_) {
+    return;
+  }
+  if (msg->header.frame_id.empty() || msg->header.frame_id == odom_frame_ ||
+    msg->header.frame_id == map_frame_ || !validPointCloudLayout(*msg))
+  {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Ignoring Scan Context cloud without a body frame and valid XYZ point layout.");
+    return;
+  }
+  const rclcpp::Time stamp(msg->header.stamp);
+  if (stamp.nanoseconds() <= 0) {
+    return;  // TF stamp zero means "latest", which must not seed this scan.
+  }
+  try {
+    const auto transform = tf_buffer_->lookupTransform(
+      odom_frame_, msg->header.frame_id, stamp, rclcpp::Duration::from_seconds(0.02));
+    const Eigen::Isometry3d odom_T_body = tf2::transformToEigen(transform.transform);
+    if (!odom_T_body.matrix().allFinite()) {
+      return;
+    }
+    pcl::PointCloud<pcl::PointXYZ> cloud;
+    pcl::fromROSMsg(*msg, cloud);
+    std::vector<Eigen::Vector3f> points;
+    points.reserve(cloud.size());
+    for (const auto & point : cloud) {
+      if (std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z)) {
+        points.emplace_back(point.x, point.y, point.z);
+      }
+    }
+    scan_context_window_.add(points, odom_T_body, stamp.nanoseconds());
+  } catch (const std::exception & error) {
+    RCLCPP_WARN_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Skipping Scan Context scan without a valid same-stamp transform: %s", error.what());
+  }
+}
+
+void SmallGicpRelocalizationNode::clearScanContextConfirmation()
+{
+  pending_scan_context_correction_.reset();
+  pending_scan_context_stamp_ = 0;
+  pending_scan_context_confirmations_ = 0;
+}
+
+void SmallGicpRelocalizationNode::attemptScanContextRelocalization()
+{
+  const auto now = this->now();
+  if (last_scan_context_attempt_.nanoseconds() != 0) {
+    const double elapsed = (now - last_scan_context_attempt_).seconds();
+    if (elapsed >= 0.0 && elapsed < scan_context_query_interval_) {
+      return;
+    }
+  }
+  if (!scan_context_database_ || !source_ || source_->empty()) {
+    return;
+  }
+  const auto query = scan_context_window_.query(scan_context_database_->config);
+  if (!query || query->stamp_ns <= last_scan_context_query_stamp_) {
+    return;
+  }
+  // SC and GICP observe the same moving robot. Never combine a fresh descriptor
+  // with a cached source from another moment, even if each is valid on its own.
+  const double query_age = static_cast<double>(now.nanoseconds() - query->stamp_ns) * 1e-9;
+  if (query_age < -0.1 || query_age > 2.0 ||
+    std::abs(query->stamp_ns - last_scan_time_.nanoseconds()) > 500000000LL)
+  {
+    clearScanContextConfirmation();
+    return;
+  }
+  last_scan_context_attempt_ = now;
+  last_scan_context_query_stamp_ = query->stamp_ns;
+  const auto matches = scan_context_database_->query(
+    query->descriptor, static_cast<std::size_t>(scan_context_max_candidates_),
+    scan_context_max_distance_, scan_context_min_overlap_);
+
+  struct Candidate
+  {
+    Eigen::Isometry3d correction;
+    double inlier_ratio;
+    double fitness;
+    std::size_t keyframe;
+  };
+  std::vector<Candidate> candidates;
+  register_->reduction.num_threads = num_threads_;
+  for (const auto & match : matches) {
+    Eigen::Isometry3d relative_yaw = Eigen::Isometry3d::Identity();
+    relative_yaw.linear() =
+      Eigen::AngleAxisd(match.yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const Eigen::Isometry3d seed = Eigen::Isometry3d(prior_map_transform_.matrix()) *
+      scan_context_database_->keyframes.at(match.index).map_T_anchor * relative_yaw *
+      query->odom_T_anchor.inverse();
+
+    // The SC keyframe is only a place proposal. A wider first pass tolerates its
+    // translation/yaw discretization, then normal-distance GICP verifies it.
+    register_->rejector.max_dist_sq = std::max(4.0F, max_dist_sq_);
+    register_->optimizer.max_iterations = std::max(8, initial_pose_search_iterations_);
+    auto coarse = register_->align(*target_, *source_, *target_tree_, seed);
+    publishTransform();
+    publishRelocState();
+    if (!coarse.T_target_source.matrix().allFinite()) {
+      continue;
+    }
+    register_->rejector.max_dist_sq = max_dist_sq_;
+    register_->optimizer.max_iterations = 20;
+    auto refined = register_->align(
+      *target_, *source_, *target_tree_, coarse.T_target_source);
+    publishTransform();
+    publishRelocState();
+    if (!refined.converged || !refined.T_target_source.matrix().allFinite()) {
+      RCLCPP_DEBUG(
+        this->get_logger(), "Scan Context keyframe %zu: GICP did not converge.", match.index);
+      continue;
+    }
+    evaluateRegistration(*source_, refined);
+    if (refined.num_inliers == 0) {
+      continue;
+    }
+    // Global initialization has no trustworthy previous position along a weak
+    // axis. Unlike tracking, it must reject such geometry instead of freezing it.
+    const Eigen::Matrix3d translation_hessian = refined.H.block<3, 3>(3, 3);
+    if (!translation_hessian.allFinite()) {
+      continue;
+    }
+    const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen_solver(translation_hessian);
+    if (eigen_solver.info() != Eigen::Success || !eigen_solver.eigenvalues().allFinite() ||
+      eigen_solver.eigenvalues()(2) <= 0.0 ||
+      eigen_solver.eigenvalues()(0) / eigen_solver.eigenvalues()(2) <
+      scan_context_min_translation_eigen_ratio_)
+    {
+      RCLCPP_DEBUG(
+        this->get_logger(), "Scan Context keyframe %zu: translation is not constrained.",
+        match.index);
+      continue;
+    }
+    const double inlier_ratio =
+      static_cast<double>(refined.num_inliers) / static_cast<double>(source_->size());
+    const double fitness = refined.error / static_cast<double>(refined.num_inliers);
+    if (!std::isfinite(fitness) || fitness > scan_context_max_fitness_score_ ||
+      inlier_ratio < scan_context_min_inlier_ratio_)
+    {
+      RCLCPP_DEBUG(
+        this->get_logger(), "Scan Context keyframe %zu: fitness %.3f, inlier ratio %.3f.",
+        match.index, fitness, inlier_ratio);
+      continue;
+    }
+    candidates.push_back({refined.T_target_source, inlier_ratio, fitness, match.index});
+  }
+  register_->rejector.max_dist_sq = max_dist_sq_;
+  if (candidates.empty()) {
+    clearScanContextConfirmation();
+    RCLCPP_INFO_THROTTLE(
+      this->get_logger(), *this->get_clock(), 5000,
+      "Scan Context found no candidate passing global GICP quality gates.");
+    return;
+  }
+
+  const double highest_inlier_ratio = std::max_element(
+    candidates.begin(), candidates.end(), [](const Candidate & a, const Candidate & b) {
+      return a.inlier_ratio < b.inlier_ratio;
+    })->inlier_ratio;
+  const Candidate * best = nullptr;
+  for (const auto & candidate : candidates) {
+    if (candidate.inlier_ratio >= highest_inlier_ratio - 0.02 &&
+      (best == nullptr || candidate.fitness < best->fitness))
+    {
+      best = &candidate;
+    }
+  }
+
+  // Compare the predicted CURRENT anchor positions, not map->odom translation:
+  // the latter depends on the arbitrary odom origin, especially after a turn.
+  const Eigen::Isometry3d best_pose = best->correction * query->odom_T_anchor;
+  for (const auto & candidate : candidates) {
+    const Eigen::Isometry3d pose = candidate.correction * query->odom_T_anchor;
+    const double separation = (pose.translation() - best_pose.translation()).norm();
+    const double rotation = Eigen::AngleAxisd(
+      best_pose.rotation().transpose() * pose.rotation()).angle();
+    const bool different_place = separation > 2.0 * scan_context_confirmation_translation_ ||
+      rotation > 2.0 * scan_context_confirmation_rotation_;
+    const bool similar_quality = candidate.inlier_ratio >= best->inlier_ratio - 0.05 &&
+      candidate.fitness <= best->fitness + std::max(0.05, 0.2 * best->fitness);
+    if (different_place && similar_quality) {
+      clearScanContextConfirmation();
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 5000,
+        "Ambiguous Scan Context locations pass GICP; waiting for another observation.");
+      return;
+    }
+  }
+
+  bool agrees = false;
+  if (pending_scan_context_correction_) {
+    const Eigen::Isometry3d previous_pose =
+      *pending_scan_context_correction_ * query->odom_T_anchor;
+    const double separation = (previous_pose.translation() - best_pose.translation()).norm();
+    const double rotation = Eigen::AngleAxisd(
+      previous_pose.rotation().transpose() * best_pose.rotation()).angle();
+    const double elapsed =
+      static_cast<double>(query->stamp_ns - pending_scan_context_stamp_) * 1e-9;
+    agrees = elapsed > 0.0 && elapsed <= 3.0 * scan_context_query_interval_ &&
+      separation <= scan_context_confirmation_translation_ &&
+      rotation <= scan_context_confirmation_rotation_;
+  }
+  pending_scan_context_confirmations_ = agrees ? pending_scan_context_confirmations_ + 1 : 1;
+  pending_scan_context_correction_ = best->correction;
+  pending_scan_context_stamp_ = query->stamp_ns;
+  RCLCPP_INFO(
+    this->get_logger(),
+    "Scan Context keyframe %zu: confirmation %d/%d, inliers %.3f, fitness %.3f",
+    best->keyframe, pending_scan_context_confirmations_, scan_context_confirmation_count_,
+    best->inlier_ratio, best->fitness);
+  if (pending_scan_context_confirmations_ < scan_context_confirmation_count_) {
+    return;
+  }
+
+  const Eigen::Isometry3d old_pose = previous_result_t_ * query->odom_T_anchor;
+  last_translation_update_ = (old_pose.translation() - best_pose.translation()).norm();
+  last_rotation_update_deg_ = Eigen::AngleAxisd(
+    old_pose.rotation().transpose() * best_pose.rotation()).angle() * 180.0 / std::acos(-1.0);
+  last_inlier_ratio_ = best->inlier_ratio;
+  last_fitness_score_ = best->fitness;
+  previous_result_t_ = result_t_ = best->correction;
+  initial_pose_received_ = true;
+  last_accepted_time_ = this->now();
+  last_manual_seed_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+  clearScanContextConfirmation();
+  setTransformTarget(result_t_, true);
+  publishRelocState();
+  RCLCPP_INFO(this->get_logger(), "Scan Context global localization confirmed.");
 }
 
 void SmallGicpRelocalizationNode::performRegistration()
 {
-  const bool waiting_for_initial_pose = require_initial_pose_ && !initial_pose_received_;
-  if (waiting_for_initial_pose) {
+  const bool waiting_for_initial_pose = !initial_pose_received_ &&
+    (require_initial_pose_ || scan_context_enabled_);
+  if (waiting_for_initial_pose && !scan_context_database_) {
     RCLCPP_WARN_THROTTLE(
       this->get_logger(), *this->get_clock(), 5000,
       "Waiting for /initialpose before accepting GICP updates.");
@@ -397,7 +780,7 @@ void SmallGicpRelocalizationNode::performRegistration()
 
   source_ = small_gicp::voxelgrid_sampling_omp<
     pcl::PointCloud<pcl::PointXYZ>, pcl::PointCloud<pcl::PointCovariance>>(
-    *accumulated_cloud_, registered_leaf_size_);
+    *accumulated_cloud_, registered_leaf_size_, num_threads_);
 
   accumulated_cloud_->clear();
 
@@ -414,10 +797,33 @@ void SmallGicpRelocalizationNode::performRegistration()
   small_gicp::estimate_covariances_omp(*source_, num_neighbors_, num_threads_);
   // 协方差就绪的最近源云 —— /initialpose 的朝向假设搜索直接复用。
   last_source_ = source_;
+  last_source_time_ = last_scan_time_;
+  const auto now = this->now();
+  const bool fix_fresh = last_accepted_time_.nanoseconds() != 0 &&
+    (now - last_accepted_time_).seconds() >= 0.0 &&
+    (now - last_accepted_time_).seconds() < localized_timeout_;
+  const bool manual_seed_pending = initial_pose_received_ &&
+    last_accepted_time_.nanoseconds() == 0 && last_manual_seed_time_.nanoseconds() != 0 &&
+    (now - last_manual_seed_time_).seconds() >= 0.0 &&
+    (now - last_manual_seed_time_).seconds() < localized_timeout_;
+  if (scan_context_database_ && !fix_fresh && !manual_seed_pending) {
+    attemptScanContextRelocalization();
+    return;
+  }
   if (waiting_for_initial_pose) {
     return;
   }
 
+  refineRegistration();
+}
+
+void SmallGicpRelocalizationNode::refineRegistration()
+{
+  if (!source_ || source_->empty() || last_source_time_.nanoseconds() == 0 ||
+    !cachedScanIsFresh((this->now() - last_source_time_).seconds(), localized_timeout_))
+  {
+    return;
+  }
   register_->reduction.num_threads = num_threads_;
   register_->rejector.max_dist_sq = max_dist_sq_;
   // 上限而非固定迭代数: 稳态跟踪一两次内收敛即提前退出, 放宽上限只帮助
@@ -426,28 +832,47 @@ void SmallGicpRelocalizationNode::performRegistration()
 
   auto result = register_->align(*target_, *source_, *target_tree_, previous_result_t_);
 
-  // 退化方向检测 (LOAM 式解重映射): 长走廊等场景下 xy 平移的某个方向缺乏
-  // 几何约束, 配准"收敛得很好"但弱方向的解纯属噪声, 会表现为沿走廊方向的
-  // 定位漂移/横跳。Hessian 平移块与下方 delta 同为右乘扰动参数化 (机体系,
-  // small_gicp 的 J 平移列为 -T.linear()), 最小/最大特征值之比低于阈值时,
-  // 只保留平移增量在强方向上的投影, 弱方向交给里程计。
-  if (result.converged && degeneracy_min_eigen_ratio_ > 0.0) {
-    const Eigen::Matrix2d translation_hessian = result.H.block<2, 2>(3, 3);
-    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eigen_solver(translation_hessian);
+  if (!result.T_target_source.matrix().allFinite()) {
+    last_fitness_score_ = std::numeric_limits<double>::infinity();
+    last_inlier_ratio_ = 0.0;
+    last_translation_update_ = std::numeric_limits<double>::infinity();
+    last_rotation_update_deg_ = std::numeric_limits<double>::infinity();
+    RCLCPP_WARN(this->get_logger(), "Rejected GICP update: non-finite 3D transform.");
+    return;
+  }
+  // 重新计算最终三维候选的对应点、协方差和残差，避免复用优化器上一轮线性化的评分。
+  evaluateRegistration(*source_, result);
+
+  // 三维平移退化检测：只抑制缺乏几何约束方向的增量，不清零绝对 z/roll/pitch。
+  // H 在当前候选的右乘扰动坐标系中 (J 平移列为 -T.linear())，因此先把
+  // map 系平移增量转入该坐标系再投影；弱方向沿用上次 map->odom 校正。
+  const Eigen::Matrix3d translation_hessian = result.H.block<3, 3>(3, 3);
+  if (result.converged && degeneracy_min_eigen_ratio_ > 0.0 &&
+    translation_hessian.allFinite())
+  {
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen_solver(translation_hessian);
     const double weak_eigenvalue = eigen_solver.eigenvalues()(0);
-    const double strong_eigenvalue = eigen_solver.eigenvalues()(1);
+    const double strong_eigenvalue = eigen_solver.eigenvalues()(2);
     if (
+      eigen_solver.info() == Eigen::Success &&
       strong_eigenvalue > 0.0 && std::isfinite(weak_eigenvalue) &&
       weak_eigenvalue / strong_eigenvalue < degeneracy_min_eigen_ratio_) {
-      const Eigen::Isometry3d raw_delta = previous_result_t_.inverse() * result.T_target_source;
-      const Eigen::Vector2d strong_direction = eigen_solver.eigenvectors().col(1);
-      Eigen::Isometry3d projected_delta = raw_delta;
-      projected_delta.translation().head<2>() =
-        strong_direction * strong_direction.dot(raw_delta.translation().head<2>());
-      result.T_target_source = previous_result_t_ * projected_delta;
+      const Eigen::Vector3d translation_delta = result.T_target_source.rotation().transpose() *
+        (result.T_target_source.translation() - previous_result_t_.translation());
+      Eigen::Vector3d projected_translation = Eigen::Vector3d::Zero();
+      for (int axis = 0; axis < 3; ++axis) {
+        if (eigen_solver.eigenvalues()(axis) / strong_eigenvalue >= degeneracy_min_eigen_ratio_) {
+          const Eigen::Vector3d direction = eigen_solver.eigenvectors().col(axis);
+          projected_translation += direction * direction.dot(translation_delta);
+        }
+      }
+      result.T_target_source.translation() = previous_result_t_.translation() +
+        result.T_target_source.rotation() * projected_translation;
+      // 质量门槛必须检查修正后真正会接受的位姿。
+      evaluateRegistration(*source_, result);
       RCLCPP_WARN_THROTTLE(
         this->get_logger(), *this->get_clock(), 5000,
-        "Degenerate GICP geometry (eigen ratio %.4f < %.4f): weak-axis translation suppressed.",
+        "Degenerate GICP geometry (eigen ratio %.4f < %.4f): weak-axis 3D translation suppressed.",
         weak_eigenvalue / strong_eigenvalue, degeneracy_min_eigen_ratio_);
     }
   }
@@ -471,7 +896,8 @@ void SmallGicpRelocalizationNode::performRegistration()
   }
 
   if (
-    !std::isfinite(fitness_score) || inlier_ratio < min_inlier_ratio_ ||
+    !std::isfinite(fitness_score) || !std::isfinite(translation_update) ||
+    !std::isfinite(rotation_update) || inlier_ratio < min_inlier_ratio_ ||
     fitness_score > max_fitness_score_ || translation_update > max_translation_update_ ||
     rotation_update > max_rotation_update_) {
     RCLCPP_WARN(
@@ -484,8 +910,11 @@ void SmallGicpRelocalizationNode::performRegistration()
   }
 
   result_t_ = previous_result_t_ = result.T_target_source;
-  // "被接受的更新"即定位成功的权威证据 (匹配点数/内点率已过门槛),
-  // 刷新时间戳并立即广播, App 端重定位确认后 ~1 个配准周期内就能看到"已定位"。
+  // /initialpose 会清空接受时间：第一次通过质量门槛的精配准已是重定位结果，
+  // 必须立即生效；只对后续连续跟踪修正保留平滑，避免正常导航时 TF 突跳。
+  const bool first_fix_after_initial_pose = last_accepted_time_.nanoseconds() == 0;
+  setTransformTarget(result_t_, first_fix_after_initial_pose);
+  // "被接受的更新"即定位成功的权威证据 (匹配点数/内点率已过门槛)。
   last_accepted_time_ = this->now();
   publishRelocState();
 
@@ -501,7 +930,7 @@ void SmallGicpRelocalizationNode::performRegistration()
 
     sensor_msgs::msg::PointCloud2 aligned_msg;
     pcl::toROSMsg(aligned_scan, aligned_msg);
-    aligned_msg.header.stamp = last_scan_time_.nanoseconds() == 0 ? this->now() : last_scan_time_;
+    aligned_msg.header.stamp = last_source_time_;
     aligned_msg.header.frame_id = map_frame_;
     aligned_scan_pub_->publish(aligned_msg);
   }
@@ -514,15 +943,32 @@ void SmallGicpRelocalizationNode::performRegistration()
     rotation_update * 180.0 / std::acos(-1.0));
 }
 
+void SmallGicpRelocalizationNode::evaluateRegistration(
+  const pcl::PointCloud<pcl::PointCovariance> & source, small_gicp::RegistrationResult & result)
+{
+  std::vector<small_gicp::GICPFactor> factors(
+    source.size(), small_gicp::GICPFactor(register_->point_factor));
+  std::tie(result.H, result.b, result.error) = register_->reduction.linearize(
+    *target_, source, *target_tree_, register_->rejector, result.T_target_source, factors);
+  result.num_inliers = static_cast<size_t>(std::count_if(
+    factors.begin(), factors.end(), [](const auto & factor) {return factor.inlier();}));
+  // converged / iterations 仍描述 align() 的优化过程；重评分不改变其语义。
+}
+
 void SmallGicpRelocalizationNode::publishTransform()
 {
-  if (result_t_.matrix().isZero()) {
+  std::lock_guard<std::mutex> lock(transform_mutex_);
+  if (!has_transform_) {
     return;
   }
+  published_transform_ = stepTowardTransform(
+    published_transform_, target_transform_, max_translation_correction_step_,
+    max_rotation_correction_step_);
 
   geometry_msgs::msg::TransformStamped transform_stamped;
-  // result_t_ is the slowly corrected map->odom transform, while odom->base
-  // continues updating at sensor rate. Re-publish the latest correction at
+  // GICP updates target_transform_ after a potentially long registration. This
+  // independent callback advances the published TF by a bounded step while
+  // odom->base continues updating at sensor rate. Re-publish at
   // wall/ROS "now" and future-date it like AMCL. Stamping it with the delayed
   // input scan made Nav2 Rotation Shim's lookup at now fail continuously with
   // "extrapolation into the future", so required turns were silently skipped.
@@ -531,8 +977,8 @@ void SmallGicpRelocalizationNode::publishTransform()
   transform_stamped.header.frame_id = map_frame_;
   transform_stamped.child_frame_id = odom_frame_;
 
-  const Eigen::Vector3d translation = result_t_.translation();
-  const Eigen::Quaterniond rotation(result_t_.rotation());
+  const Eigen::Vector3d translation = published_transform_.translation();
+  const Eigen::Quaterniond rotation(published_transform_.rotation());
 
   transform_stamped.transform.translation.x = translation.x();
   transform_stamped.transform.translation.y = translation.y();
@@ -543,6 +989,17 @@ void SmallGicpRelocalizationNode::publishTransform()
   transform_stamped.transform.rotation.w = rotation.w();
 
   tf_broadcaster_->sendTransform(transform_stamped);
+}
+
+void SmallGicpRelocalizationNode::setTransformTarget(
+  const Eigen::Isometry3d & transform, bool snap)
+{
+  std::lock_guard<std::mutex> lock(transform_mutex_);
+  target_transform_ = transform;
+  has_transform_ = true;
+  if (snap) {
+    published_transform_ = transform;
+  }
 }
 
 void SmallGicpRelocalizationNode::initialPoseCallback(
@@ -569,25 +1026,27 @@ void SmallGicpRelocalizationNode::initialPoseCallback(
     return;
   }
   map_to_robot_base_rotation.normalize();
-  const Eigen::Isometry3d map_to_robot_base = makePlanarTransform(
-    pose.position.x, pose.position.y,
-    planarYaw(map_to_robot_base_rotation.toRotationMatrix()));
+  Eigen::Isometry3d map_to_robot_base = Eigen::Isometry3d::Identity();
+  map_to_robot_base.translation() << pose.position.x, pose.position.y, pose.position.z;
+  map_to_robot_base.linear() = map_to_robot_base_rotation.toRotationMatrix();
 
   try {
     auto transform =
       tf_buffer_->lookupTransform(odom_frame_, robot_base_frame_, tf2::TimePointZero);
-    Eigen::Isometry3d odom_to_robot_base = projectToPlanar(
-      tf2::transformToEigen(transform.transform));
+    const Eigen::Isometry3d odom_to_robot_base = tf2::transformToEigen(transform.transform);
     Eigen::Isometry3d map_to_odom = map_to_robot_base * odom_to_robot_base.inverse();
     // 多假设朝向搜索: 用户在 App 里只需要点准位置, 朝向给错也能被纠正
     // (最优假设由粗配准内点率选出); 搜索失败/无缓存扫描时按给定朝向种子。
     map_to_odom = searchYawHypotheses(map_to_odom, map_to_robot_base, odom_to_robot_base);
 
+    clearScanContextConfirmation();
+    last_manual_seed_time_ = this->now();
     initial_pose_received_ = true;
     previous_result_t_ = result_t_ = map_to_odom;
-    // 重置定位健康度: 用户刚设的位姿还没被扫描匹配验证过, 先回到"未定位",
-    // 等下一次被接受的 GICP 更新 (通常 <1s) 再翻成"已定位" — 匹配不上就一直
-    // 保持"需要重定位", App 端能如实看到这次重定位没有成功。
+    setTransformTarget(result_t_, true);
+    // App 以 required=true -> false 确认本次人工重定位。先发布待确认状态，
+    // 精配准留给下一轮有效扫描；同一回调内快速成功会覆盖深度为 1 的 DDS
+    // 订阅队列，让忙碌的网关漏掉 true。给定 TF 立即生效，健康度仍需几何验证。
     last_accepted_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
     publishRelocState();
   } catch (tf2::TransformException & ex) {
@@ -605,65 +1064,66 @@ Eigen::Isometry3d SmallGicpRelocalizationNode::searchYawHypotheses(
     return map_to_odom_guess;
   }
   const auto minimum_points = static_cast<size_t>(std::max(min_source_points_, 0));
-  if (!last_source_ || last_source_->size() < minimum_points) {
+  if (!last_source_ || last_source_->size() < minimum_points ||
+    last_source_time_.nanoseconds() == 0 ||
+    !cachedScanIsFresh((this->now() - last_source_time_).seconds(), localized_timeout_))
+  {
     RCLCPP_INFO(
-      this->get_logger(), "Yaw hypothesis search skipped: no cached scan yet, seeding as given.");
+      this->get_logger(), "Yaw hypothesis search skipped: no fresh cached scan, seeding as given.");
     return map_to_odom_guess;
   }
 
-  const double base_x = map_to_robot_base.translation().x();
-  const double base_y = map_to_robot_base.translation().y();
-  const double base_yaw = planarYaw(map_to_robot_base.rotation());
   constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
 
-  // 一次性突发: 每个假设一轮少迭代的粗配准, 结果只用来挑种子; 精配准仍由
-  // 2Hz 周期完成。performRegistration 每周期都会重设迭代上限, 这里改完
-  // 不必恢复。
+  // 一次性突发: 每个假设一轮少迭代的粗配准，结果只用来挑种子；下一轮
+  // 有效扫描的 refineRegistration 会重设精配准迭代上限。
   register_->reduction.num_threads = num_threads_;
   register_->rejector.max_dist_sq = max_dist_sq_;
   register_->optimizer.max_iterations = std::max(2, initial_pose_search_iterations_);
 
-  double best_inlier_ratio = -1.0;
-  double best_fitness = std::numeric_limits<double>::infinity();
-  int best_index = -1;
-  Eigen::Isometry3d best_transform = map_to_odom_guess;
+  std::vector<std::pair<double, double>> scores(
+    initial_pose_yaw_hypotheses_, {-1.0, std::numeric_limits<double>::infinity()});
+  std::vector<Eigen::Isometry3d> transforms(initial_pose_yaw_hypotheses_);
+  const Eigen::Isometry3d robot_base_to_odom = odom_to_robot_base.inverse();
   for (int hypothesis = 0; hypothesis < initial_pose_yaw_hypotheses_; ++hypothesis) {
-    // hypothesis 0 = 按给定朝向, 其余均匀铺满一圈。
+    // 只改变绕 map Z 轴的朝向假设，保留输入位置、高度和倾斜姿态。
     const double yaw_offset =
       kTwoPi * static_cast<double>(hypothesis) / static_cast<double>(initial_pose_yaw_hypotheses_);
-    const Eigen::Isometry3d seed =
-      makePlanarTransform(base_x, base_y, base_yaw + yaw_offset) * odom_to_robot_base.inverse();
-    const auto result = register_->align(*target_, *last_source_, *target_tree_, seed);
-    // 搜索突发会占住本节点 (单线程 executor) 数秒, 期间 20Hz 的 map->odom
-    // TF 定时器不会运行。逐假设手动重发一次当前估计, 把 TF 空窗压缩到单次
-    // align 的时长, 避免 Nav2/位姿流在重定位瞬间报 TF 外推超时。
+    Eigen::Isometry3d hypothesis_pose = map_to_robot_base;
+    hypothesis_pose.linear() =
+      Eigen::AngleAxisd(yaw_offset, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+      map_to_robot_base.rotation();
+    const Eigen::Isometry3d seed = hypothesis_pose * robot_base_to_odom;
+    auto result = register_->align(*target_, *last_source_, *target_tree_, seed);
+    // 逐假设重发一次当前估计；独立 TF 回调通常也会保持 20Hz，这里同时兼容
+    // 组件被装入单线程容器的场景，避免 Nav2/位姿流出现 TF 空窗。
     publishTransform();
-    if (!result.converged || result.num_inliers == 0) {
+    if (!result.converged || !result.T_target_source.matrix().allFinite()) {
+      continue;
+    }
+    evaluateRegistration(*last_source_, result);
+    if (result.num_inliers == 0) {
       continue;
     }
     const double inlier_ratio =
       static_cast<double>(result.num_inliers) / static_cast<double>(last_source_->size());
     const double fitness = result.error / static_cast<double>(result.num_inliers);
-    // 内点率优先; 差距在 2% 内视为平手, 取平均误差更小者。hypothesis 0 先
-    // 评估, 平手时自然保留给定朝向。best_inlier_ratio 只增不减: 平手换人时
-    // 若也跟着换成较低的比值, 连续多个"各差 <2%"的假设会把基准一路棘轮
-    // 下移, 最终赢家可能比真正的最高内点率低不止 2%。
-    const bool better = inlier_ratio > best_inlier_ratio + 0.02 ||
-      (inlier_ratio > best_inlier_ratio - 0.02 && fitness < best_fitness);
-    if (better) {
-      best_inlier_ratio = std::max(best_inlier_ratio, inlier_ratio);
-      best_fitness = fitness;
-      best_index = hypothesis;
-      best_transform = result.T_target_source;
+    if (!std::isfinite(fitness) || fitness > max_fitness_score_ ||
+      inlier_ratio < min_inlier_ratio_)
+    {
+      continue;
     }
+    scores[hypothesis] = {inlier_ratio, fitness};
+    transforms[hypothesis] = result.T_target_source;
   }
 
-  if (best_index < 0 || best_inlier_ratio < min_inlier_ratio_) {
+  // 以所有有效候选的真实最高内点率为基准，在 2% 范围内挑最低误差；
+  // 完全平手时保留最早候选 (给定朝向先评估)。
+  const int best_index = selectYawHypothesis(scores, min_inlier_ratio_);
+  if (best_index < 0) {
     RCLCPP_WARN(
       this->get_logger(),
-      "Yaw hypothesis search found no hypothesis above inlier gate (best ratio %.3f); "
-      "seeding as given.",
-      best_inlier_ratio);
+      "Yaw hypothesis search found no hypothesis passing 3D quality gates; seeding as given.");
     return map_to_odom_guess;
   }
   RCLCPP_INFO(
@@ -671,8 +1131,8 @@ Eigen::Isometry3d SmallGicpRelocalizationNode::searchYawHypotheses(
     "Yaw hypothesis search: hypothesis %d/%d wins (offset %.0f deg, inliers %.3f, fitness %.3f).",
     best_index, initial_pose_yaw_hypotheses_,
     360.0 * static_cast<double>(best_index) / static_cast<double>(initial_pose_yaw_hypotheses_),
-    best_inlier_ratio, best_fitness);
-  return best_transform;
+    scores[best_index].first, scores[best_index].second);
+  return transforms[best_index];
 }
 
 }  // namespace small_gicp_relocalization

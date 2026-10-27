@@ -118,6 +118,7 @@ class RosLaunchBackend:
     ) -> None:
         self._lock = threading.RLock()
         self._children: dict[str, subprocess.Popen[bytes]] = {}
+        self._records: dict[str, ProcessRecord] = {}
         self._registry = ProcessRegistry(registry_path or _default_registry_path())
         self._livox_config_path = livox_config_path
         # navigation→navigation 换图的热切换钩子 (ROS 服务调用由 node 注入;
@@ -136,13 +137,11 @@ class RosLaunchBackend:
         # 的驱动组不保留 (仍需清整组防孤儿), 由下一次 start 重新拉起。
         with self._lock:
             children = dict(self._children)
-            kept: dict[str, subprocess.Popen[bytes]] = {}
             if keep_driver:
                 driver = children.get("livox")
                 if driver is not None and driver.poll() is None:
-                    kept["livox"] = children.pop("livox")
-            self._children = kept
-            children = list(children.values())
+                    children.pop("livox")
+            children = list(children.items())
         # 并行停组: 扩图/导航 runtime 有 gicp + point_lio + livox 三组, 逐组
         # SIGINT→等待→SIGKILL 最坏是各组超时之和 (30s+), 会顶穿网关 30s 的
         # set_mode 服务超时并触发 App 重试风暴 (见 RuntimeSupervisor 的同模式
@@ -150,15 +149,15 @@ class RosLaunchBackend:
         # 顺序依赖 —— 所有进程都在被终止, 短暂的话题断流无害。
         errors: list[Exception | None] = [None] * len(children)
 
-        def stop_at(index: int, child: subprocess.Popen[bytes]) -> None:
+        def stop_at(index: int, name: str) -> None:
             try:
-                self._stop_child(child)
+                self._stop_named(name)
             except Exception as exc:  # keep cleaning the remaining groups
                 errors[index] = exc
 
         threads = [
-            threading.Thread(target=stop_at, args=(index, child), daemon=True)
-            for index, child in enumerate(children)
+            threading.Thread(target=stop_at, args=(index, name), daemon=True)
+            for index, (name, _child) in enumerate(children)
         ]
         for thread in threads:
             thread.start()
@@ -175,22 +174,19 @@ class RosLaunchBackend:
 
     def poll_failed_processes(self) -> dict[str, int]:
         failures: dict[str, int] = {}
-        exited_children: list[subprocess.Popen[bytes]] = []
+        exited_children: list[str] = []
         with self._lock:
             for name, child in list(self._children.items()):
                 return_code = child.poll()
                 if return_code is not None:
                     failures[name] = int(return_code)
-                    exited_children.append(child)
-                    self._children.pop(name, None)
-            if failures:
-                self._persist_children()
+                    exited_children.append(name)
         # ros2 launch 的父进程退出后，节点子进程仍可能留在原进程组。即使
         # leader 已退出也要清整组，不能仅从 registry 丢掉 PID。
         cleanup_errors: list[Exception] = []
-        for child in exited_children:
+        for name in exited_children:
             try:
-                self._stop_child(child)
+                self._stop_named(name)
             except Exception as exc:
                 cleanup_errors.append(exc)
         if cleanup_errors:
@@ -289,6 +285,10 @@ class RosLaunchBackend:
                 "-r", "cloud_in:=/cloud_registered",
                 "-r", "scan:=/scan",
                 "-p", "transform_tolerance:=0.05",
+                "-p", "angle_min:=-2.0943951023931953",
+                "-p", "angle_max:=2.0943951023931953",
+                "-p", "min_height:=-1.1",
+                "-p", "max_height:=0.4",
             ],
         )
 
@@ -346,10 +346,12 @@ class RosLaunchBackend:
 
     def _stop_named(self, name: str) -> None:
         with self._lock:
-            child = self._children.pop(name, None)
+            child = self._children.get(name)
         if child is not None:
             self._stop_child(child)
         with self._lock:
+            if self._children.get(name) is child:
+                self._children.pop(name, None)
             self._persist_children()
 
     @staticmethod
@@ -406,16 +408,17 @@ class RosLaunchBackend:
         raise subprocess.TimeoutExpired(str(process_group), timeout_s)
 
     def _persist_children(self) -> None:
+        records = {}
+        for name, child in self._children.items():
+            start_time = self._read_process_start_time(child.pid)
+            previous = self._records.get(name)
+            if start_time is not None:
+                records[name] = ProcessRecord(child.pid, start_time)
+            elif previous is not None and previous.pid == child.pid:
+                records[name] = previous
+        self._records = records
         try:
-            self._registry.replace(
-                {
-                    name: ProcessRecord(child.pid, start_time)
-                    for name, child in self._children.items()
-                    if (
-                        start_time := self._read_process_start_time(child.pid)
-                    ) is not None
-                }
-            )
+            self._registry.replace(records)
         except OSError:
             # Registry recovery is defense-in-depth; never prevent an immediate
             # stop/start operation because the runtime directory is read-only.
@@ -423,15 +426,16 @@ class RosLaunchBackend:
 
     def _cleanup_stale_groups(self) -> None:
         stale = self._registry.load()
-        try:
-            self._registry.replace({})
-        except OSError:
-            pass
         if os.name != "posix":
             return
-        for record in stale.values():
+        for name, record in list(stale.items()):
             if self._registered_group_is_owned(record):
                 self._terminate_stale_group(record.pid)
+            del stale[name]
+            try:
+                self._registry.replace(stale)
+            except OSError as error:
+                self._log_warning(f"failed to update recovered process registry: {error}")
 
     @staticmethod
     def _read_process_start_time(pid: int) -> int | None:
@@ -462,18 +466,15 @@ class RosLaunchBackend:
             os.killpg(process_group, signal.SIGINT)
         except ProcessLookupError:
             return
-        except PermissionError:
-            return
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             try:
                 os.killpg(process_group, 0)
             except ProcessLookupError:
                 return
-            except PermissionError:
-                return
             time.sleep(0.05)
         try:
             os.killpg(process_group, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        except ProcessLookupError:
+            return
+        RosLaunchBackend._wait_for_group_exit(process_group, timeout_s=2.0)

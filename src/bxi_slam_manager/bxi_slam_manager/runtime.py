@@ -138,6 +138,9 @@ class RuntimeSupervisor:
             cached = self._results.get(request.request_id)
             if cached is not None:
                 return cached
+            # Bound all result paths, including invalid and already-active requests.
+            if len(self._results) >= 256:
+                self._results.pop(next(iter(self._results)))
             validation_error = self._validate_request(request)
             if validation_error:
                 result = RuntimeResult(False, "", validation_error)
@@ -185,10 +188,6 @@ class RuntimeSupervisor:
                 self._mapping_save_hold = False
                 result = RuntimeResult(True, transition_id, "accepted")
             self._results[request.request_id] = result
-            # 幂等缓存只需覆盖网关的短期重试窗口；request_id 带 uuid 后缀，
-            # 不设上限会随运行时间无界增长。dict 保序，弹出最老的即可。
-            while len(self._results) > 256:
-                self._results.pop(next(iter(self._results)))
             return result
 
     def update_localization(

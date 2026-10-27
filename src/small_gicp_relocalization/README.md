@@ -7,6 +7,20 @@ A simple example: Implementing point cloud alignment and localization using [sma
 
 Given a registered pointcloud (based on the odom frame) and prior pointcloud (mapped using [pointlio](https://github.com/SMBU-PolarBear-Robotics-Team/Point-LIO) or similar tools), the node will calculate the transformation between the two point clouds and publish the correction from the `map` frame to the `odom` frame.
 
+Localization uses full 3D transforms throughout initialization, registration, quality checks,
+and TF publication. `/initialpose` retains position and orientation; yaw hypotheses vary only
+heading while preserving height and tilt. Updates never reset z, roll, or pitch to zero.
+Degeneracy filtering suppresses weakly constrained 3D translation increments, then recomputes
+the GICP inlier ratio and fitness at the filtered pose. Translation and rotation jump limits
+apply to the full 3D correction. Accepted corrections retain the existing TF smoothing.
+
+Scan Context now supplies automatic initial-pose candidates when the prior map has a valid
+`<map>.pcd.scdb` sidecar. The mapping launch records this database from the full deskewed
+body cloud. Automatic candidates must pass GICP quality checks and confirmation on different
+scans before localization is reported. Missing or incompatible databases keep the manual
+`/initialpose` workflow. See [the integration guide](../../docs/SCAN_CONTEXT_LOCALIZATION.md)
+for map recording, coordinate conventions, recovery and parameters.
+
 ## Dependencies
 
 - ROS2 Humble

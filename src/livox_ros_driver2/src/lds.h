@@ -28,6 +28,7 @@
 #define LIVOX_ROS_DRIVER_LDS_H_
 
 #include <map>
+#include <atomic>
 
 #include "comm/semaphore.h"
 #include "comm/comm.h"
@@ -44,7 +45,6 @@ class Lds {
 
   void StorageImuData(ImuData* imu_data);
   void StoragePointData(PointFrame* frame);
-  void StorageLvxPointData(PointFrame* frame);
 
   int8_t GetHandle(const uint8_t lidar_type, const PointPacket* lidar_point);
   void PushLidarData(PointPacket* lidar_data, const uint8_t index, const uint64_t base_time);
@@ -75,7 +75,7 @@ class Lds {
   double publish_freq_;
   uint8_t data_src_;
  private:
-  volatile bool request_exit_;
+  std::atomic<bool> request_exit_;
 };
 
 }  // namespace livox_ros

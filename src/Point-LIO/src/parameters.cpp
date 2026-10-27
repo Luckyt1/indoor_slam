@@ -3,7 +3,6 @@
 bool is_first_frame = true;
 double lidar_end_time = 0.0, first_lidar_time = 0.0, time_con = 0.0;
 double last_timestamp_lidar = -1.0, last_timestamp_imu = -1.0;
-int pcd_index = 0;
 IVoxType::Options ivox_options_;
 int ivox_nearby_type = 6;
 
@@ -13,6 +12,7 @@ state_input state_in;
 state_output state_out;
 std::string lid_topic, imu_topic;
 std::string world_frame = "map", body_frame = "odom";
+std::string lidar_mapping_frame = "lidar_mapping";
 bool prop_at_freq_of_imu = true, check_satu = true, con_frame = false, cut_frame = false;
 bool use_imu_as_input = false, space_down_sample = true,
      publish_odometry_without_downsample = false;
@@ -28,11 +28,10 @@ double laser_point_cov = 0.01, acc_norm;
 double vel_cov, acc_cov_input, gyr_cov_input;
 double gyr_cov_output, acc_cov_output, b_gyr_cov, b_acc_cov;
 double imu_meas_acc_cov, imu_meas_omg_cov;
-int lidar_type, pcd_save_interval;
+int lidar_type;
 std::vector<double> gravity_init, gravity;
-bool runtime_pos_log, pcd_save_en, path_en, extrinsic_est_en = true;
+bool runtime_pos_log, path_en, extrinsic_est_en = true;
 bool scan_pub_en, scan_body_pub_en, tf_send_en;
-bool pcd_save_filter_en = true;
 bool filter_rear_points = false;
 double rear_filter_angle_deg = 145.0;
 bool occlusion_filter_en = true;
@@ -46,19 +45,6 @@ double loop_keyframe_angle_deg = 12.0;
 int loop_min_keyframe_separation = 20;
 double loop_search_radius_m = 2.0;
 double loop_fitness_threshold = 0.18;
-double static_voxel_size_m = 0.18;
-int static_min_observations = 3;
-int static_min_keyframe_span = 4;
-int static_min_visibility_checks = 4;
-double static_min_visibility_confidence = 0.65;
-double static_visibility_azimuth_deg = 1.5;
-double static_visibility_elevation_deg = 1.5;
-int static_visibility_neighbor_bins = 1;
-int static_max_visibility_frames = 48;
-double static_free_space_margin_m = 0.35;
-double static_max_stddev_m = 0.12;
-double static_trim_ratio = 0.20;
-int pcd_save_minimum_output_points = 200;
 shared_ptr<Preprocess> p_pre;
 shared_ptr<ImuProcess> p_imu;
 double time_update_last = 0.0, time_current = 0.0, time_predict_last_const = 0.0, t_last = 0.0;
@@ -78,6 +64,8 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
   p_pre.reset(new Preprocess());
   p_imu.reset(new ImuProcess());
   try {
+    lidar_mapping_frame = nh->declare_parameter<std::string>(
+      "publish.lidar_mapping_frame", "lidar_mapping");
     nh->declare_parameter<bool>("prop_at_freq_of_imu", true);
     nh->get_parameter("prop_at_freq_of_imu", prop_at_freq_of_imu);
 
@@ -235,15 +223,6 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
     nh->declare_parameter<bool>("runtime_pos_log_enable", false);
     nh->get_parameter("runtime_pos_log_enable", runtime_pos_log);
 
-    nh->declare_parameter<bool>("pcd_save.pcd_save_en", false);
-    nh->get_parameter("pcd_save.pcd_save_en", pcd_save_en);
-
-    nh->declare_parameter<int>("pcd_save.interval", -1);
-    nh->get_parameter("pcd_save.interval", pcd_save_interval);
-
-    nh->declare_parameter<bool>("pcd_save.filter_en", true);
-    nh->get_parameter("pcd_save.filter_en", pcd_save_filter_en);
-
     nh->declare_parameter<double>("mapping.lidar_time_inte", 0.1);
     nh->get_parameter("mapping.lidar_time_inte", lidar_time_inte);
 
@@ -292,53 +271,6 @@ void readParameters(std::shared_ptr<rclcpp::Node> & nh)
 
     nh->declare_parameter<double>("loop_closure.fitness_threshold", 0.18);
     nh->get_parameter("loop_closure.fitness_threshold", loop_fitness_threshold);
-
-    nh->declare_parameter<double>("pcd_save.static_voxel_size_m", 0.18);
-    nh->get_parameter("pcd_save.static_voxel_size_m", static_voxel_size_m);
-
-    nh->declare_parameter<int>("pcd_save.static_min_observations", 3);
-    nh->get_parameter("pcd_save.static_min_observations", static_min_observations);
-
-    nh->declare_parameter<int>("pcd_save.static_min_keyframe_span", 4);
-    nh->get_parameter("pcd_save.static_min_keyframe_span", static_min_keyframe_span);
-
-    nh->declare_parameter<int>("pcd_save.static_min_visibility_checks", 4);
-    nh->get_parameter(
-      "pcd_save.static_min_visibility_checks", static_min_visibility_checks);
-
-    nh->declare_parameter<double>("pcd_save.static_min_visibility_confidence", 0.65);
-    nh->get_parameter(
-      "pcd_save.static_min_visibility_confidence", static_min_visibility_confidence);
-
-    nh->declare_parameter<double>("pcd_save.static_visibility_azimuth_deg", 1.5);
-    nh->get_parameter(
-      "pcd_save.static_visibility_azimuth_deg", static_visibility_azimuth_deg);
-
-    nh->declare_parameter<double>("pcd_save.static_visibility_elevation_deg", 1.5);
-    nh->get_parameter(
-      "pcd_save.static_visibility_elevation_deg", static_visibility_elevation_deg);
-
-    nh->declare_parameter<int>("pcd_save.static_visibility_neighbor_bins", 1);
-    nh->get_parameter(
-      "pcd_save.static_visibility_neighbor_bins", static_visibility_neighbor_bins);
-
-    nh->declare_parameter<int>("pcd_save.static_max_visibility_frames", 48);
-    nh->get_parameter(
-      "pcd_save.static_max_visibility_frames", static_max_visibility_frames);
-
-    nh->declare_parameter<double>("pcd_save.static_free_space_margin_m", 0.35);
-    nh->get_parameter(
-      "pcd_save.static_free_space_margin_m", static_free_space_margin_m);
-
-    nh->declare_parameter<double>("pcd_save.static_max_stddev_m", 0.12);
-    nh->get_parameter("pcd_save.static_max_stddev_m", static_max_stddev_m);
-
-    nh->declare_parameter<double>("pcd_save.static_trim_ratio", 0.20);
-    nh->get_parameter("pcd_save.static_trim_ratio", static_trim_ratio);
-
-    nh->declare_parameter<int>("pcd_save.minimum_output_points", 200);
-    nh->get_parameter(
-      "pcd_save.minimum_output_points", pcd_save_minimum_output_points);
 
     nh->declare_parameter<int>("ivox_nearby_type", 18);
     nh->get_parameter("ivox_nearby_type", ivox_nearby_type);

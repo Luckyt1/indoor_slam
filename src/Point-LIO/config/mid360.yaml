@@ -55,7 +55,7 @@
             occlusion_depth_margin_m: 0.9
             occlusion_surface_tolerance_m: 0.6
             gravity: [ 0.0, 0.0, -9.81]                   # [0.0, 9.810, 0.0] # gravity to be aligned
-            gravity_init: [ 0.0, 0.0, -9.810]              # [0.0, 9.810, 0.0] # # preknown gravity in the first IMU body frame, use when imu_en is False or start from a non-stationary state
+            gravity_init: [ 0.0, 0.0, 9.810]               # Used only without IMU; otherwise startup samples determine gravity
             extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
             extrinsic_R: [ 1.0, 0.0, 0.0,
                            0.0, 1.0, 0.0,
@@ -67,10 +67,11 @@
         publish:
             path_en: False                                   # False: close the path output
             scan_publish_en: True                           # False: close all the point cloud output
-            scan_bodyframe_pub_en: False                    # No in-tree consumer; avoid a second full cloud conversion every frame
+            scan_bodyframe_pub_en: True                     # Full-view deskewed body cloud for SC recording and queries
             tf_send_en: True                                # True: publish odometry TF
             world_frame: "odom"                             # Point-LIO local frame; relocalization publishes map -> odom
             body_frame: "body_raw"                          # Robot/body frame under odom; corrected to base_link via static TF
+            lidar_mapping_frame: "lidar_mapping"            # Timestamped estimator extrinsic for FreeDOM ray origins
 
         loop_closure:
             enabled: False                                  # Reserved; saving persists the live mapping result unchanged
@@ -80,21 +81,4 @@
             search_radius_m: 2.0
             fitness_threshold: 0.18
 
-        pcd_save:
-            pcd_save_en: True
-            filter_en: False                                # Reserved; live mapping filters are already applied before saving
-            static_voxel_size_m: 0.18
-            static_min_observations: 3
-            static_min_keyframe_span: 4                     # Seen across separated keyframes, not a brief passer-by
-            static_min_visibility_checks: 4                 # Require enough hit/free-space evidence before classifying
-            static_min_visibility_confidence: 0.65          # Removert-style visibility consistency threshold
-            static_visibility_azimuth_deg: 1.5              # Compact spherical range image; evaluated only when saving
-            static_visibility_elevation_deg: 1.5
-            static_visibility_neighbor_bins: 1             # Conservative 3x3 angular neighborhood avoids edge false positives
-            static_max_visibility_frames: 48               # Uniform temporal sampling bounds save-time complexity
-            static_free_space_margin_m: 0.35                # Pose/noise tolerance before a farther hit becomes a conflict
-            static_max_stddev_m: 0.12                       # Reject spatially unstable returns after robust trimming
-            static_trim_ratio: 0.20                         # Remove the largest residual outliers around the median
-            minimum_output_points: 200                     # Match GICP target minimum; reject non-empty but unusable maps
-            interval: -1                                    # how many LiDAR frames saved in each pcd file;
-                                                            # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+        # Complete filtered PCD saving is owned by freedom_mapping_node.
