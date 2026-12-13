@@ -1,0 +1,8 @@
+<library path="mppi_local_plan_controller">
+  <class
+    name="bxi_nav::MppiLocalPlanController"
+    type="bxi_nav::MppiLocalPlanController"
+    base_class_type="nav2_core::Controller">
+    <description>Publishes the MPPI optimized local trajectory as a map-frame path.</description>
+  </class>
+</library>

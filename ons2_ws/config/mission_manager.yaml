@@ -1,0 +1,45 @@
+/mission_manager:
+  ros__parameters:
+    map_frame: map
+    base_frame: base_link
+    odom_frame: odom
+    odom_topic: /nav/odom
+    plan_service: /map_planner/plan
+    nav_path_action: /neupan/nav_path
+    stop_topic: /neupan/stop
+    goal_topic: /sru/goal_pose
+    enable_topic: /sru/cmd_vel_enable
+    planner_cmd_vel_topic: /sru/cmd_vel
+
+    local_planner: neupan
+    local_planner_mode: action
+    navigation_mode: replan_periodic
+    periodic_replan_sec: 3.0
+    initial_plan_timeout_sec: 15.0
+
+    enable_alignment: true
+    route_segment_enable: true
+    route_segment_length_m: 10.0
+    route_segment_overlap_m: 3.0
+    path_safety_scan_max_age_sec: 1.0
+
+    recovery_shadow_enable: true
+    recovery_behavior_enable: true
+
+    nav_watchdog_timeout_sec: 6.0
+    nav_stall_timeout_sec: 15.0
+    alignment_watchdog_timeout_sec: 15.0
+    handover_settle_sec: 0.2
+
+    enable_dynamic_mode: false
+    enable_follow_search: false
+    follow_search_scan_topic: /scan_360
+
+    install_gate_enable: true
+    install_gate_shadow: false
+    install_gate_blocked_half_width_m: 0.26
+    install_gate_blocked_forward_m: 2.2
+    install_gate_blocked_enter_sec: 1.5
+    install_gate_blocked_exit_sec: 1.0
+    path_block_replan_enable: true
+    path_block_replan_cooldown_sec: 2.5

@@ -1,0 +1,8 @@
+<library path="goal_rotation_shim_controller">
+  <class
+    name="bxi_nav::GoalRotationShimController"
+    type="bxi_nav::GoalRotationShimController"
+    base_class_type="nav2_core::Controller">
+    <description>Rotates once toward a new route and aligns the final goal heading.</description>
+  </class>
+</library>

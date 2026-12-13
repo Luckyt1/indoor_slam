@@ -1,0 +1,38 @@
+# ROS 2 build & runtime artifacts
+build/
+install/
+log/
+data/
+ons2_ws/build/
+ons2_ws/install/
+ons2_ws/log/
+compile_commands.json
+.clangd
+
+# Python virtualenvs & bytecode/cache
+venv/
+.venv/
+neupan/venv/
+__pycache__/
+*.pyc
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local map / pointcloud artifacts
+src/Point-LIO/PCD
+maps/PCD/scans.pcd
+/pcd2pgm_headless
+
+# Editor / AI tool local folders
+.vscode/
+.cache/
+.claude/
+.agents/
+.omx/
+.omc/
+.codex/
+.repo_memory/

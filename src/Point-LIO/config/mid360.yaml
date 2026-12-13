@@ -1,0 +1,84 @@
+/**:
+    ros__parameters:
+        use_imu_as_input: False                             # Change to True to use IMU as input of Point-LIO
+        prop_at_freq_of_imu: True
+        check_satu: True
+        init_map_size: 10
+        point_filter_num: 5                                 # 4->5 减轻逐点 EKF 计算与队列积压
+        space_down_sample: True
+        filter_size_surf: 0.20                               # 0.15->0.20 与 small_gicp registered_leaf_size 对齐
+        filter_size_map: 0.20                                # 0.15->0.20 降低 iVox 检索/更新耗时
+        ivox_nearby_type: 6                                 # Options: 0, 6, 18, 26
+        runtime_pos_log_enable: False                       # Option: True
+
+        common:
+            lid_topic: "livox/lidar"
+            imu_topic: "livox/imu"
+            con_frame: False                                # True: if you need to combine several LiDAR frames into one
+            con_frame_num: 1                                # the number of frames combined
+            cut_frame: False                                # True: if you need to cut one LiDAR frame into several subframes
+            cut_frame_time_interval: 0.05                    # should be integral fraction of 1 / LiDAR frequency
+            time_diff_lidar_to_imu: 0.0                     # Time offset between LiDAR and IMU calibrated by other algorithms, e.g., LI-Init (find in Readme)
+
+        preprocess:
+            lidar_type: 1                                   # 1 for Livox serials LiDAR, 2 for Velodyne LiDAR, 3 for ouster LiDAR
+            scan_line: 6
+            timestamp_unit: 3                               # the unit of time/t field in the PointCloud2 rostopic: 0-second, 1-milisecond, 2-microsecond, 3-nanosecond.
+            blind: 0.3
+
+        mapping:
+            imu_en: True
+            extrinsic_est_en: False                         # for aggressive motion, set this variable False
+            imu_time_inte: 0.005                            # = 1 / frequency of IMU
+            lidar_time_inte: 0.05
+            satu_acc: 3.0                                   # the saturation value of IMU's acceleration. not related to the units
+            satu_gyro: 35.0                                 # the saturation value of IMU's angular velocity. not related to the units
+            acc_norm: 1.0                                   # 1.0 for g as unit, 9.81 for m/s^2 as unit of the IMU's acceleration
+            lidar_meas_cov: 0.01                            # 0.001
+            acc_cov_output: 500.0
+            gyr_cov_output: 1000.0
+            b_acc_cov: 0.0001
+            b_gyr_cov: 0.0001
+            imu_meas_acc_cov: 0.01                          # 0.1 # 2
+            imu_meas_omg_cov: 0.05                          # 0.1 # 2
+            gyr_cov_input: 0.01                             # for IMU as input model
+            acc_cov_input: 0.1                              # for IMU as input model
+            plane_thr: 0.1                                  # 0.05, the threshold for plane criteria, the smaller, the flatter a plane
+            match_s: 70.0
+            det_range: 20.0                                 # Indoor cap: ignores weak far returns beyond useful room-scale geometry
+            ivox_grid_resolution: 0.5
+            filter_rear_points: True                        # Ignore the 120-degree rear sector while walking behind the robot
+            rear_filter_angle_deg: 120.0
+            occlusion_filter_en: True                       # Reject far returns hidden behind a narrow wall seam
+            occlusion_azimuth_resolution_deg: 1.0
+            occlusion_elevation_resolution_deg: 2.0
+            occlusion_depth_margin_m: 0.9
+            occlusion_surface_tolerance_m: 0.6
+            gravity: [ 0.0, 0.0, -9.81]                   # [0.0, 9.810, 0.0] # gravity to be aligned
+            gravity_init: [ 0.0, 0.0, 9.810]               # Used only without IMU; otherwise startup samples determine gravity
+            extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
+            extrinsic_R: [ 1.0, 0.0, 0.0,
+                           0.0, 1.0, 0.0,
+                           0.0, 0.0, 1.0]
+
+        odometry:
+            publish_odometry_without_downsample: False
+
+        publish:
+            path_en: False                                   # False: close the path output
+            scan_publish_en: True                           # False: close all the point cloud output
+            scan_bodyframe_pub_en: True                     # Full-view deskewed body cloud for SC recording and queries
+            tf_send_en: True                                # True: publish odometry TF
+            world_frame: "odom"                             # Point-LIO local frame; relocalization publishes map -> odom
+            body_frame: "body_raw"                          # Robot/body frame under odom; corrected to base_link via static TF
+            lidar_mapping_frame: "lidar_mapping"            # Timestamped estimator extrinsic for FreeDOM ray origins
+
+        loop_closure:
+            enabled: False                                  # Reserved; saving persists the live mapping result unchanged
+            keyframe_distance_m: 0.60
+            keyframe_angle_deg: 12.0
+            min_keyframe_separation: 20
+            search_radius_m: 2.0
+            fitness_threshold: 0.18
+
+        # Complete filtered PCD saving is owned by freedom_mapping_node.

@@ -1,0 +1,34 @@
+/atomic_move:
+  ros__parameters:
+    control_frame: map
+    base_frame: base_link
+    control_frequency: 20.0
+    stuck_timeout: 2.0
+
+    linear_kp: 1.0
+    linear_ki: 0.02
+    linear_kd: 0.02
+    linear_max_vel: 0.35
+    linear_min_vel: 0.10
+    linear_tolerance: 0.15
+    linear_max_duration: 15.0
+    linear_fine_window: 0.10
+    linear_pulse_duration: 0.08
+    linear_settle_duration: 0.15
+    linear_stuck_tolerance: 0.01
+
+    angular_kp: 1.2
+    angular_ki: 0.01
+    angular_kd: 0.03
+    angular_max_vel: 0.65
+    angular_min_vel: 0.16
+    angular_tolerance: 0.12
+    angular_fine_window: 0.18
+    angular_pulse_duration: 0.08
+    angular_settle_duration: 0.15
+    angular_max_duration: 15.0
+    angular_kick_duration: 0.20
+    angular_stuck_tolerance: 0.03
+
+    alignment_heading_tolerance: 0.18
+    alignment_max_duration: 12.0

@@ -1,0 +1,16 @@
+/**:
+  ros__parameters:
+    input_topic: /cloud_registered
+    sensor_frame: lidar_mapping
+    process_hz: 10.0
+    snapshot_hz: 2.0
+    sensor:
+      min_range: 0.2
+      max_range: 20.0
+      min_z: -4.0
+      max_z: 4.0
+    freedom:
+      sub_voxel_size: 0.05
+      counts_to_free: 3
+      counts_to_revert: 20
+      num_threads: 2

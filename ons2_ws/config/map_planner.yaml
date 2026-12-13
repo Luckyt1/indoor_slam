@@ -1,0 +1,35 @@
+/map_planner:
+  ros__parameters:
+    inflation_radius: 0.20
+    obstacle_threshold: 50
+    publish_path: true
+    service_name: plan
+    sliding_map_max_age_sec: 2.0
+    require_fresh_sliding_map: true
+    path_max_start_offset_m: 0.25
+    inflated_map_publish_period_sec: 1.0
+    inflated_map_window_m: 15.0
+    smoothing_iterations: 40
+    smoothing_max_deviation_m: 0.30
+    obstacle_cost_weight: 3.5
+    obstacle_cost_safe_distance: 0.32
+    dynamic_obstacle_cost_weight: 3.2
+    dynamic_obstacle_cost_safe_distance: 0.20
+    sliding_map_start_exempt_radius_m: 0.36
+    line_of_sight_safe_distance: 0.16
+    start_heading_penalty_weight: 3.5
+    start_heading_penalty_radius_m: 1.2
+    turn_penalty_weight: 0.5
+    use_global_memory: false
+    global_memory_res: 0.20
+    global_memory_inflation_radius: 0.30
+    global_memory_exempt_radius_m: 0.0
+    path_initial_heading_tol_deg: 45.0
+    path_protect_initial_m: 0.25
+    path_validate_enable: true
+    path_min_clear_m: 0.05
+    start_escape_enable: true
+    start_escape_max_radius_m: 0.45
+    goal_relocate_enable: true
+    goal_relocate_clearance_m: 0.26
+    goal_relocate_max_radius_m: 2.5
